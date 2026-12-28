@@ -23,31 +23,31 @@ Inside the Admin Portal, the camera captures a face without typing any ID. The s
 
 ```mermaid
 flowchart TD
-    subgraph S1["1. Browser & Route Guard"]
-        V1["identify-1n.blade.php<br>Captures webcam frame"]
-        R1["routes/web.php (L47)<br>POST /frbas/identify-1n"]
-        MW1["HasFrbasAccess.php (L26)<br>Checks User::hasFrbasAccess()"]
+    subgraph S1["1. Browser Capture & Role Guard"]
+        V1["identify-1n.blade.php<br>Captures webcam photo and sends it to server"]
+        R1["routes/web.php (L47)<br>Receives POST /frbas/identify-1n request"]
+        MW1["HasFrbasAccess.php (L26) & User.php (L92)<br>Verifies user has FRBAS permission in users table"]
     end
 
-    subgraph S2["2. Biometric 1:N Pipeline"]
-        C1["Attendance1NController.php (L46)<br>Converts image to hex"]
-        B1["BiometricApiService.php (L331)<br>NIC Cloud: /face_count -> /face_antispoof -> /face_identification"]
-        B2["BiometricApiService.php (L404)<br>NIC Cloud Secondary: /face_encoding + /face_similarity"]
-        FailV["HTTP 422 / 503<br>Plain error message"]
+    subgraph S2["2. Sending to NIC Cloud & Comparing Encodings"]
+        C1["Attendance1NController.php (L46, L279)<br>Converts captured photo into binary hex stream"]
+        B1["BiometricApiService.php (L72, L105, L331)<br>Sends photo to NIC Cloud: checks 1 face, checks live person, searches 1:N"]
+        B2["BiometricApiService.php (L129, L174, L404)<br>Extracts live encoding on NIC Cloud and compares with saved encodings in PostgreSQL"]
+        FailV["HTTP 422 / 503 Response<br>Shows clear plain message: Face not matching / Please try again"]
     end
 
-    subgraph S3["3. Authorization & Database"]
-        Auth["Controller.php (L15)<br>authorizeAttendanceTarget()"]
-        FailA["HTTP 403<br>Unauthorized target"]
-        DB["PostgreSQL<br>attendance_records + attendance_events"]
+    subgraph S3["3. Role Check & Saving Attendance"]
+        Auth["Controller.php (L15)<br>Checks if logged-in role is allowed to mark matched person"]
+        FailA["HTTP 403 Forbidden<br>Shows clear message: You are not authorized for this person"]
+        DB["PostgreSQL (attendance_records + attendance_events)<br>Saves check-in/out time, similarity score, and verified status"]
     end
 
     V1 --> R1 --> MW1 --> C1 --> B1
-    B1 -->|If /face_identification has no match| B2
-    B1 -->|Match found| Auth
-    B2 -->|Match found| Auth
-    B2 -->|No match or spoof| FailV
-    Auth -->|Blocked| FailA
+    B1 -->|No 1:N match yet| B2
+    B1 -->|Person matched| Auth
+    B2 -->|Person matched| Auth
+    B2 -->|Spoof, crowd, or no match| FailV
+    Auth -->|Not allowed| FailA
     Auth -->|Allowed| DB
 ```
 
@@ -104,34 +104,34 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph A1["1. Admin Device Provisioning (/admin/devices)"]
-        AC["AdminDeviceController.php (L12, L26, L64)<br>Create, toggle, or regenerate device key"]
-        DM["Device.php (L44)<br>generateApiKey(): dev_ + 40 chars + SHA-256"]
-        DB1["PostgreSQL: devices<br>Stores api_key_hash & fixed direction"]
+    subgraph A1["1. Admin Creates Gateway & X-API-Key (/admin/devices)"]
+        AC["AdminDeviceController.php (L12, L26, L64)<br>Admin creates camera device or regenerates compromised key"]
+        DM["Device.php (L44)<br>Generates plain key dev_... and hashes it with SHA-256"]
+        DB1["PostgreSQL: devices table<br>Saves SHA-256 api_key_hash and fixed direction (IN or OUT)"]
     end
 
-    subgraph A2["2. Raspberry Pi / IP Camera Ingress"]
-        HW["Raspberry Pi Python Script<br>Captures JPEG -> POST /api/device/attendance/capture + X-API-Key"]
-        AR["routes/api.php (L16)<br>verifyDeviceApiKey middleware"]
-        VK["VerifyDeviceApiKey.php (L13)<br>Device::verifyApiKey() (L58) via hash_equals()"]
-        F401["HTTP 401<br>Invalid or revoked key"]
+    subgraph A2["2. Raspberry Pi Sends Photo with X-API-Key"]
+        HW["Raspberry Pi / IP Camera Python Script<br>Captures JPEG and sends POST /api/device/attendance/capture with X-API-Key"]
+        AR["routes/api.php (L16)<br>Routes hardware request through verifyDeviceApiKey guard"]
+        VK["VerifyDeviceApiKey.php (L13) & Device.php (L58)<br>Compares X-API-Key hash safely using hash_equals() and updates last_ping_at"]
+        F401["HTTP 401 Unauthorized<br>Clear message: Invalid or disabled device key"]
     end
 
-    subgraph A3["3. Frame Processing Pipeline & Turnstile Response"]
-        DC1["DeviceCaptureController.php (L31, L43, L249)<br>extractHex() converts image/base64 -> hex; reads DB direction"]
-        DC2["BiometricApiService::identify1N() (L331)<br>/face_count -> /face_antispoof -> /face_identification"]
-        DC3["DeviceCaptureController.php (L108, L129, L162)<br>1:N enrolled check -> Staff 403 block -> 60s Debounce (L28)"]
-        F503["HTTP 503 (retry_after_seconds: 2)<br>Logs service_error in attendance_events"]
-        DB2["PostgreSQL (L190-L225)<br>attendance_events + attendance_records + calculateDailySummary()"]
-        GPIO["HTTP 200 -> Raspberry Pi GPIO Relay<br>Unlatches turnstile for 3-5s"]
+    subgraph A3["3. NIC Cloud Matching, Policy Checks & Gate Relay"]
+        DC1["DeviceCaptureController.php (L31, L43, L249)<br>Converts JPEG/base64 to hex and reads server-side direction (IN or OUT)"]
+        DC2["BiometricApiService.php (L331)<br>Sends photo to NIC Cloud: checks 1 face, live person, and compares encodings"]
+        DC3["DeviceCaptureController.php (L108, L129, L162)<br>Checks 1:N enrolled -> blocks staff (403) -> enforces 60s cooldown"]
+        F503["HTTP 503 Retry Response<br>Logs service_error; tells Raspberry Pi to retry after 2 seconds"]
+        DB2["PostgreSQL (L190-L225)<br>Saves verified punch in attendance_events + attendance_records"]
+        GPIO["HTTP 200 -> Raspberry Pi GPIO Relay<br>Receives status=verified and opens turnstile gate for 3-5 seconds"]
     end
 
     AC --> DM --> DB1
     HW --> AR --> VK
-    VK -->|Invalid or inactive| F401
-    VK -->|Valid active device| DC1 --> DC2
-    DC2 -->|Vision timeout| F503
-    DC2 -->|Verified match| DC3 --> DB2 --> GPIO
+    VK -->|Key invalid or revoked| F401
+    VK -->|Key verified| DC1 --> DC2
+    DC2 -->|Vision server busy| F503
+    DC2 -->|Face matched| DC3 --> DB2 --> GPIO
 ```
 
 ### File-by-File Breakdown (What Each File Does & Important Lines)
@@ -172,21 +172,21 @@ Unauthenticated entrance terminals strictly for **Students / Interns**. Every 2.
 
 ```mermaid
 flowchart TD
-    subgraph P1["1. Public Browser Capture (No Login)"]
-        K1N["public-identify-1n.blade.php -> POST /attendance/1n/identify<br>Attendance1NController::identify() (L46, extractHex L279)"]
-        Gate["terminal.blade.php -> POST /gate/capture<br>GateTerminalController::capture() (L67, extractHex L299)"]
+    subgraph P1["1. Public Kiosk & Gate Camera Capture (No Login)"]
+        K1N["public-identify-1n.blade.php -> Attendance1NController::identify() (L46)<br>Captures webcam photo every 2.5s and converts it to hex"]
+        Gate["terminal.blade.php -> GateTerminalController::capture() (L67)<br>Captures Gate-IN or Gate-OUT photo and converts it to hex"]
     end
 
-    subgraph P2["2. Vision Pipeline, Staff Block & 60s Debounce"]
-        Bio["BiometricApiService.php<br>checkSingleFace (L72) -> checkLiveness (L105) -> identify1N (L331)"]
-        Staff["Controller::authorizeAttendanceTarget(student, true) (L15)<br>& GateTerminalController Staff Check (L165-L201)"]
-        F403["HTTP 403 Forbidden<br>Logs rejected_staff in attendance_events"]
-        Deb["AttendanceCalculationService::getDebounceRemainingSeconds() (L28)<br>GateTerminalController (L204-L238)"]
-        F200["HTTP 200 Cooldown Notice<br>Logs rate_limited without duplicate attendance_records"]
+    subgraph P2["2. NIC Cloud Comparison, Staff Block & 60s Cooldown"]
+        Bio["BiometricApiService.php (L72, L105, L331, L404)<br>Sends photo to NIC Cloud: checks 1 face, liveness, and compares against saved encodings"]
+        Staff["Controller.php (L15) & GateTerminalController (L165-L201)<br>Checks if matched person is a Student/Intern"]
+        F403["HTTP 403 Forbidden<br>Logs rejected_staff; shows clear message: Reserved for Students only"]
+        Deb["AttendanceCalculationService (L28) & GateTerminalController (L204-L238)<br>Checks if student already scanned at this gate within last 60 seconds"]
+        F200["HTTP 200 Cooldown Notice<br>Logs rate_limited; shows clear cooldown message without duplicate punch"]
     end
 
-    subgraph P3["3. Valid Student Punch & Daily Summary"]
-        DB["PostgreSQL<br>attendance_events (verified) + attendance_records + calculateDailySummary() (L58)"]
+    subgraph P3["3. Saving Verified Student Attendance"]
+        DB["PostgreSQL (attendance_events + attendance_records)<br>Saves verified punch, updates check_in_at / check_out_at, returns green success card"]
     end
 
     K1N --> Bio
@@ -194,7 +194,7 @@ flowchart TD
     Bio --> Staff
     Staff -->|Officer or Developer| F403
     Staff -->|Student Intern| Deb
-    Deb -->|Scanned < 60s ago| F200
+    Deb -->|Scanned within 60s| F200
     Deb -->|Fresh scan| DB
 ```
 
@@ -224,10 +224,10 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    L1["1. Intern First Login (Quick Password Str::random(10))<br>LoginController::login() (L28)"] --> MW["2. bootstrap/app.php (L22)<br>forcePasswordReset middleware intercepts"]
-    MW --> PR["3. PasswordChangeController.php (L12, L25, L58)<br>showForceResetForm() -> forceReset() -> Hash::make() updates users"]
-    PR --> Cal["4. TraineeAttendanceController::myAttendance() (L29)<br>Reads attendance_records, attendance_events, leaves (w/ rejection_reason)"]
-    Cal --> Lv["5. TraineeAttendanceController::applyLeave() (L238, L315)<br>Inserts/Updates leaves linked to under_officer_id"]
+    L1["1. Intern Logs In with Quick Password (Str::random(10))<br>LoginController::login() (L28) checks credentials"] --> MW["2. bootstrap/app.php (L22)<br>forcePasswordReset middleware blocks dashboard until password is changed"]
+    MW --> PR["3. PasswordChangeController.php (L12, L25, L58)<br>Hashes new personal password with Hash::make() and saves to users table"]
+    PR --> Cal["4. TraineeAttendanceController::myAttendance() (L29)<br>Loads attendance_records, attendance_events, and leaves + rejection_reason"]
+    Cal --> Lv["5. TraineeAttendanceController::applyLeave() (L238, L315)<br>Saves leave request in leaves table routed to Supervising Officer"]
 ```
 
 ### File-by-File Breakdown (What Each File Does & Important Lines)
@@ -256,36 +256,36 @@ flowchart TD
 ```mermaid
 flowchart LR
     subgraph STU["Student Portal (/trainee/my-attendance)"]
-        S_Gate["Public 1:N / Gate-In / Gate-Out / Pi"]
-        S_Cal["Student Calendar<br>TraineeAttendanceController (L29)"]
-        S_Lv["Apply Leave<br>TraineeAttendanceController (L238)"]
+        S_Gate["1. Student scans at Public 1:N / Gate / Raspberry Pi<br>(Compares live photo vs saved encoding)"]
+        S_Cal["2. Student Calendar (TraineeAttendanceController L29)<br>Shows live attendance and Officer rejection reason"]
+        S_Lv["3. Student Applies Leave (L238)<br>Sends leave request to Supervising Officer"]
     end
 
-    subgraph DB["Shared PostgreSQL Bridge"]
-        T1["frbas_registrations<br>(under_officer_id links Student to Officer)"]
-        T2["attendance_records & attendance_events"]
-        T3["leaves<br>(status + rejection_reason)"]
-        T4["pending_intern_registrations"]
+    subgraph DB["Shared PostgreSQL Database"]
+        T1["frbas_registrations<br>Links Student to Officer via under_officer_id"]
+        T2["attendance_records & attendance_events<br>Stores verified check-in/out & 1:N events"]
+        T3["leaves<br>Stores status & Officer rejection_reason"]
+        T4["pending_intern_registrations<br>Holds Developer-submitted intern + cloud encoding"]
     end
 
     subgraph OFF["Officer Portal (/officer/*)"]
-        O_App["Intern Approvals<br>OfficerInternApprovalController (L20, L58, L201)"]
-        O_Int["Supervised Interns & CSV<br>OfficerInternController (L13, L81)"]
-        O_Lv["Leave Inbox<br>OfficerLeaveController (L14, L51, L66)"]
-        O_1N["Officer 1:N<br>Controller.php (L15)"]
+        O_App["4. Officer Approves Intern (L58, L95, L183)<br>Creates user, saves encoding in attendance_students, generates Quick Password"]
+        O_Int["5. Officer Views Interns & Exports CSV (L13, L81)<br>Filtered strictly by under_officer_id"]
+        O_Lv["6. Officer Leave Inbox (L14, L51, L66)<br>Approves or rejects with clear typed reason"]
+        O_1N["7. Officer 1:N Attendance (Controller.php L15)<br>Marks Self + Own Supervised Interns only"]
     end
 
-    S_Gate --> T2
-    T2 --> S_Cal
-    T2 --> O_Int
-    S_Lv --> T3
-    T1 --> O_Lv
-    T3 --> O_Lv
-    O_Lv -->|Saves status & rejection_reason| T3
-    T3 --> S_Cal
-    O_App -->|Approves & sets under_officer_id| T1
-    O_App -->|Updates status| T4
-    O_1N --> T2
+    S_Gate -->|Saves punch| T2
+    T2 -->|Displays| S_Cal
+    T2 -->|Exports| O_Int
+    S_Lv -->|Inserts| T3
+    T1 -->|Routes to Officer| O_Lv
+    T3 -->|Reads| O_Lv
+    O_Lv -->|Saves status & reason| T3
+    T3 -->|Shows on calendar| S_Cal
+    O_App -->|Activates & saves encoding| T1
+    O_App -->|Marks approved| T4
+    O_1N -->|Saves punch| T2
 ```
 
 ---
