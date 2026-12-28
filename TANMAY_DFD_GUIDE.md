@@ -31,8 +31,8 @@ flowchart TD
 
     subgraph S2["2. Sending to NIC Cloud & Comparing Encodings"]
         C1["Attendance1NController.php (L46, L279)<br>Converts captured photo into binary hex stream"]
-        B1["BiometricApiService.php (L72, L105, L331)<br>Sends photo to NIC Cloud: checks 1 face, checks live person, searches 1:N"]
-        B2["BiometricApiService.php (L129, L174, L404)<br>Extracts live encoding on NIC Cloud and compares with saved encodings in PostgreSQL"]
+        B1["BiometricApiService.php (L72, L105, L331)<br>Sends photo to NIC Cloud: checks 1 face, checks liveness, searches NIC 1:N"]
+        B2["BiometricApiService.php (L129, L174, L404)<br>Sends live photo to NIC /face_encoding, then sends live + DB encodings to NIC /face_similarity"]
         FailV["HTTP 422 / 503 Response<br>Shows clear plain message: Face not matching / Please try again"]
     end
 
@@ -75,7 +75,7 @@ flowchart TD
      - **Line 72** (`checkSingleFace()`): Calls NIC `/face_count` (must equal `1`).
      - **Line 105** (`checkLiveness()`): Calls NIC `/face_antispoof` (rejects printed photos and mobile screens).
      - **Line 331** (`identify1N()`): Calls the NIC Cloud `/face_identification` endpoint (zero local embedding computation or local file/browser storage).
-     - **Lines 404–420** (Secondary Cloud Pipeline): If `/face_identification` returns no match or is busy, it still stays **100% on the NIC Cloud Vision Server**—calling `/face_encoding` (**Line 129**) to extract the live 512-dim vector and `/face_similarity` (**Line 174**) on the NIC Cloud to compare against cloud-generated embeddings stored in PostgreSQL (`attendance_students`), enforcing both the similarity threshold and top-1 vs top-2 margin.
+     - **Lines 404–420** (Secondary Cloud Pipeline): If `/face_identification` returns no match or is busy, it still stays **100% on the NIC Cloud Vision Server**—calling NIC `/face_encoding` (**Line 129**) to get the live 512-dim vector, reading saved cloud-generated encodings from **`attendance_students`** (`is_identifiable_1n = true`), and sending **both** to NIC `/face_similarity` (**Line 174**) on the NIC Cloud to compute the similarity score, enforcing both the threshold and top-1 vs top-2 margin.
 
 6. **`app/Http/Controllers/Controller.php`** *(Base Authorization)*
    - **Important Line:** **Line 15** (`authorizeAttendanceTarget()`).
@@ -178,7 +178,7 @@ flowchart TD
     end
 
     subgraph P2["2. NIC Cloud Comparison, Staff Block & 60s Cooldown"]
-        Bio["BiometricApiService.php (L72, L105, L331, L404)<br>Sends photo to NIC Cloud: checks 1 face, liveness, and compares against saved encodings"]
+        Bio["BiometricApiService.php (L72, L105, L331, L404)<br>Sends photo to NIC Cloud: checks 1 face, liveness, searches 1:N / compares via NIC /face_similarity"]
         Staff["Controller.php (L15) & GateTerminalController (L165-L201)<br>Checks if matched person is a Student/Intern"]
         F403["HTTP 403 Forbidden<br>Logs rejected_staff; shows clear message: Reserved for Students only"]
         Deb["AttendanceCalculationService (L28) & GateTerminalController (L204-L238)<br>Checks if student already scanned at this gate within last 60 seconds"]
@@ -361,7 +361,7 @@ flowchart LR
 
 11. **"Why does `BiometricApiService::identify1N()` call `/face_identification` first and then fall back to `/face_encoding` + `/face_similarity`?"**
     - **Code:** `BiometricApiService.php` **Lines 331–420**.
-    - **Answer:** **Both stages run 100% on the NIC Cloud Vision Server**—we never compute or store embeddings locally on the laptop or browser. Calling NIC Cloud `/face_identification` is fast for large galleries; if that container has no match or is temporarily out of sync, the secondary cloud pipeline (**Lines 404–420**) calls NIC Cloud `/face_encoding` + NIC Cloud `/face_similarity` against the cloud-generated embeddings in PostgreSQL (`attendance_students`), guaranteeing zero downtime.
+    - **Answer:** **Both stages compute 100% on the NIC Cloud Vision Server**—we never compute or store embeddings locally on the laptop or browser. Calling NIC Cloud `/face_identification` is fast for large galleries; if that container has no match or is temporarily out of sync, the secondary cloud pipeline (**Lines 404–420**) gets the live vector from NIC `/face_encoding`, reads the saved cloud encodings from PostgreSQL (`attendance_students`), and sends both to NIC `/face_similarity` so the NIC Cloud computes the match score.
 
 12. **"What if two identical twins or very similar faces are in `attendance_students` during 1:N?"**
     - **Code:** `BiometricApiService.php` **Lines 369 & 404–420**.
