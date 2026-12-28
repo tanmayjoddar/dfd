@@ -31,8 +31,8 @@ flowchart TD
 
     subgraph S2["2. Biometric 1:N Pipeline"]
         C1["Attendance1NController.php (L46)<br>Converts image to hex"]
-        B1["BiometricApiService.php (L331)<br>/face_count -> /face_antispoof -> /face_identification"]
-        B2["BiometricApiService.php (L404)<br>Fallback: /face_encoding + /face_similarity"]
+        B1["BiometricApiService.php (L331)<br>NIC Cloud: /face_count -> /face_antispoof -> /face_identification"]
+        B2["BiometricApiService.php (L404)<br>NIC Cloud Secondary: /face_encoding + /face_similarity"]
         FailV["HTTP 422 / 503<br>Plain error message"]
     end
 
@@ -43,7 +43,7 @@ flowchart TD
     end
 
     V1 --> R1 --> MW1 --> C1 --> B1
-    B1 -->|External miss| B2
+    B1 -->|If /face_identification has no match| B2
     B1 -->|Match found| Auth
     B2 -->|Match found| Auth
     B2 -->|No match or spoof| FailV
@@ -74,8 +74,8 @@ flowchart TD
    - **Important Lines:**
      - **Line 72** (`checkSingleFace()`): Calls NIC `/face_count` (must equal `1`).
      - **Line 105** (`checkLiveness()`): Calls NIC `/face_antispoof` (rejects printed photos and mobile screens).
-     - **Line 331** (`identify1N()`): Calls the external NIC `/face_identification` endpoint.
-     - **Lines 404–420** (Fallback): If external 1:N does not match, calls `getEmbedding()` (**Line 129**) for a 512-dim vector, queries **`attendance_students`** (`is_identifiable_1n = true`), compares via `/face_similarity` (**Line 174**), and enforces both the similarity threshold and top-1 vs top-2 margin.
+     - **Line 331** (`identify1N()`): Calls the NIC Cloud `/face_identification` endpoint (zero local embedding computation or local file/browser storage).
+     - **Lines 404–420** (Secondary Cloud Pipeline): If `/face_identification` returns no match or is busy, it still stays **100% on the NIC Cloud Vision Server**—calling `/face_encoding` (**Line 129**) to extract the live 512-dim vector and `/face_similarity` (**Line 174**) on the NIC Cloud to compare against cloud-generated embeddings stored in PostgreSQL (`attendance_students`), enforcing both the similarity threshold and top-1 vs top-2 margin.
 
 6. **`app/Http/Controllers/Controller.php`** *(Base Authorization)*
    - **Important Line:** **Line 15** (`authorizeAttendanceTarget()`).
@@ -361,7 +361,7 @@ flowchart LR
 
 11. **"Why does `BiometricApiService::identify1N()` call `/face_identification` first and then fall back to `/face_encoding` + `/face_similarity`?"**
     - **Code:** `BiometricApiService.php` **Lines 331–420**.
-    - **Answer:** Calling the external `/face_identification` microservice is fast for large galleries. However, if that container is temporarily out of sync or unreachable, the fallback (**Lines 404–420**) extracts the 512-dim vector via `/face_encoding` and compares against `attendance_students` (`is_identifiable_1n = true`) via `/face_similarity`, guaranteeing zero downtime.
+    - **Answer:** **Both stages run 100% on the NIC Cloud Vision Server**—we never compute or store embeddings locally on the laptop or browser. Calling NIC Cloud `/face_identification` is fast for large galleries; if that container has no match or is temporarily out of sync, the secondary cloud pipeline (**Lines 404–420**) calls NIC Cloud `/face_encoding` + NIC Cloud `/face_similarity` against the cloud-generated embeddings in PostgreSQL (`attendance_students`), guaranteeing zero downtime.
 
 12. **"What if two identical twins or very similar faces are in `attendance_students` during 1:N?"**
     - **Code:** `BiometricApiService.php` **Lines 369 & 404–420**.
