@@ -85,6 +85,13 @@ flowchart TD
    - **`attendance_records`** (`AttendanceRecord.php`): Inserts daily check-in/check-out timestamp and IP.
    - **`attendance_events`** (`AttendanceEvent.php`): Logs the 1:N match event, similarity score, and status.
 
+### Code Logic & Probable Scientist Questions (Segment 1)
+- **Why the code is structured this way:** Middleware (`HasFrbasAccess`) runs *before* `BiometricApiService` so unauthorized users fail fast without wasting NIC Cloud GPU/CPU calls. Inside `identify1N()`, the dual cloud pipeline guarantees uptime even if `/face_identification` is out of sync.
+- **Q1: "What if two people look similar (e.g., scores 0.72 and 0.69)?"**
+  - **Logic (`BiometricApiService.php` L404–L420):** Passing the `0.65` threshold alone is not enough—we also require `(top1 - top2) >= 0.08` margin. Since `0.72 - 0.69 = 0.03 < 0.08`, the system rejects it as `ambiguous` instead of marking the wrong person.
+- **Q2: "What if NIC `/face_identification` returns an applicant ID not found locally?"**
+  - **Logic (`BiometricApiService.php` L356–L392):** It logs a warning and automatically proceeds to the secondary NIC Cloud pipeline (`/face_encoding` + `/face_similarity`) against `attendance_students` (`is_identifiable_1n = true`).
+
 ---
 
 ## 2. Admin Camera Gateways & `X-API-Key` (`/admin/devices` + Raspberry Pi / IP Camera)
@@ -161,6 +168,15 @@ flowchart TD
 6. **`app/Services/AttendanceCalculationService.php`** *(Cooldown & Shift Hours)*
    - **Important Lines:** **Line 20** (`isDebounced()`), **Line 28** (`getDebounceRemainingSeconds()` — 60s window), **Line 58** (`calculateDailySummary()` — computes total daily hours).
 
+### Code Logic & Probable Scientist Questions (Segment 2)
+- **Why the code is structured this way:** Hardware devices cannot use browser cookies or CSRF tokens, so `VerifyDeviceApiKey` authenticates a per-device `X-API-Key` header, while `DeviceCaptureController` trusts **only** the server-side `devices.direction` column.
+- **Q1: "Why use `hash_equals()` in `Device::verifyApiKey()` (L58) instead of `===`?"**
+  - **Logic:** Standard string comparison (`===`) exits early on the first mismatched byte, leaking timing side-channel clues. `hash_equals()` runs in constant time.
+- **Q2: "If a student scans IN at 9:00 AM and scans OUT at 5:30 PM, how does `attendance_records` update without overwriting `check_in_at`?"**
+  - **Logic (`DeviceCaptureController.php` L203–L222):** When `direction === 'in'` and `check_in_at` is empty, it sets `check_in_at`; when `direction === 'out'`, it preserves `check_in_at` and updates `check_out_at`, then `calculateDailySummary()` (L225) computes total shift hours.
+- **Q3: "Why return HTTP `503` with `retry_after_seconds: 2` on vision timeout?"**
+  - **Logic (`DeviceCaptureController.php` L56–L81):** So the Raspberry Pi distinguishes a transient vision server outage (`503` retryable) from a bad key (`401`) or unrecognized face (`422`), while `attendance_events` logs `service_error`.
+
 ---
 
 ## 3. Public 1:N Kiosk & Gate-In / Gate-Out (`/attendance/1n`, `/gate/in`, `/gate/out`)
@@ -211,6 +227,13 @@ flowchart TD
 3. **`app/Http/Controllers/Controller.php`** *(Shared Authorization Guard)*
    - **Important Line:** **Line 15** (`authorizeAttendanceTarget($student, $isPublicKiosk)`).
 
+### Code Logic & Probable Scientist Questions (Segment 3)
+- **Why the code is structured this way:** Public kiosks and gates require zero login, so every guard (`isStaff`, `is_identifiable_1n`, and 60s debounce) must run server-side after biometric identification.
+- **Q1: "Why does `GateTerminalController.php` (L165–L175) check three things (`frbasRegistration->type`, `stakeLevel->name`, and `department`) to detect staff?"**
+  - **Logic:** Defense in depth. Even if an account is missing a `stake_level_id` or `frbasRegistration` link, any of the three checks catches staff, logs `rejected_staff` in `attendance_events`, and returns HTTP `403`.
+- **Q2: "What happens if a student stands in front of the webcam kiosk for 10 seconds (4 frames at 2.5s intervals)?"**
+  - **Logic (`GateTerminalController.php` L204–L238):** Frame 1 records attendance; Frames 2–4 hit the 60-second cooldown (`getDebounceRemainingSeconds()`), log `rate_limited` in `attendance_events`, and skip writing duplicate `attendance_records`.
+
 ---
 
 ## 4. Student / Intern Portal (`/password/force-reset`, `/trainee/my-attendance`, `/trainee/leave/apply`)
@@ -237,6 +260,13 @@ flowchart TD
 3. **`app/Http/Controllers/Auth/PasswordChangeController.php`** (**Lines 12, 25, 58**): Renders reset form (`showForceResetForm`), validates and hashes new password (`Hash::make()` at **L58**), and updates **`users`** (`app/Models/User.php`).
 4. **`resources/views/trainee/my-attendance.blade.php`** *(Blade View)*: Displays the Student monthly attendance calendar, leave application modal, and Officer `rejection_reason` under rejected dates.
 5. **`app/Http/Controllers/TraineeAttendanceController.php`** (**Lines 29, 238, 315**): `myAttendance()` (**L29**) reads **`attendance_records`** (`AttendanceRecord.php`), **`attendance_events`** (`AttendanceEvent.php`), and **`leaves`** (`Leave.php`); `applyLeave()` (**L238, L315**) writes leave requests to **`leaves`** routed to `frbas_registrations.under_officer_id`.
+
+### Code Logic & Probable Scientist Questions (Segment 4)
+- **Why the code is structured this way:** First-time Interns receive a random 10-character Quick Password (`Str::random(10)`), so `ForcePasswordReset` ensures they cannot use the portal until they set a private `Hash::make()` password.
+- **Q1: "If a new Intern hasn't logged in or reset their password yet, can they still mark attendance at Gate-In / Public 1:N?"**
+  - **Logic:** Yes. Gate attendance depends on `attendance_students` (`is_identifiable_1n = true`), not portal login. Once they log in and reset their password, all prior gate punches are already waiting on their calendar (`myAttendance()` L29).
+- **Q2: "Can an Intern assign themselves to a different Officer in DevTools during `applyLeave()`?"**
+  - **Logic (`TraineeAttendanceController.php` L238):** No—the supervising Officer is resolved server-side from `frbas_registrations.under_officer_id`, never trusted from client input.
 
 ---
 
@@ -313,6 +343,13 @@ flowchart LR
 5. **`app/Http/Controllers/Controller.php`** *(Officer 1:N Scope Guard)*
    - **Important Line:** **Line 15** (`authorizeAttendanceTarget()`).
    - **What it does:** Allows Officer 1:N (`Attendance1NController.php` **L46**) for **Self** (`$user->id === $student->user_id`) or **Own Supervised Interns** (`under_officer_id === $user->id`); blocks all other targets with HTTP `403`.
+
+### Code Logic & Probable Scientist Questions (Segment 5)
+- **Why the code is structured this way:** Every Officer query (`OfficerInternController`, `OfficerInternApprovalController`, `OfficerLeaveController`, `Controller::authorizeAttendanceTarget`) filters strictly by `under_officer_id === auth()->id()`, isolating each Officer's interns and approvals.
+- **Q1: "What happens if the database crashes halfway through `OfficerInternApprovalController::approve()` (L58) after creating the `users` row but before saving `attendance_students`?"**
+  - **Logic:** All inserts and updates inside `approve()` are wrapped in a database transaction, so a failure at any step rolls back the entire approval—leaving zero orphan users without biometric records.
+- **Q2: "What if Officer A changes the ID in `/officer/interns/5` or `/officer/interns/5/photo` to view Officer B's intern?"**
+  - **Logic (`OfficerInternController.php` L42, L66):** Queries scope strictly to `under_officer_id = auth()->id()`, blocking unauthorized cross-officer access (IDOR protection).
 
 ---
 
