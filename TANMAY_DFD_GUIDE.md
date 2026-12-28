@@ -1,257 +1,331 @@
-# EXACT CODEBASE DATA FLOW & FILE RESPONSIBILITY GUIDE (TANMAY'S MODULE)
-### 1:N Identification, Camera Gateways (`X-API-Key`), Public Kiosks/Gates, Student Portal & Officer Portal Connectivity
+# TANMAY'S TECHNICAL DFD & FILE RESPONSIBILITY GUIDE
+### 1:N Identification, Camera Gateways (`X-API-Key`), Public Gates, Student Portal & Officer Portal
 #### Centre of Excellence in Artificial Intelligence (COE-AI), National Informatics Centre (NIC), Kolkata
 
 ---
 
-## 1. Flow 1: Admin 1:1 & 1:N Biometric Verification (`/frbas/mark-attendance` & `/frbas/identify-1n`)
-
-### What this Mode is:
-Inside the **Admin Portal**, Admin can run **1:1 Face Verification** (enter 6-digit Face ID or 10-digit mobile + live camera frame) and **1:N Face Identification** (camera-only, no ID typed) across **all roles** (Admin, Officer, Developer, and Intern). Every frame is checked live against the NIC Central Vision Server with zero local embeddings stored on disk or browser.
-
-### Quick File Responsibility Summary (Read this first):
-- `mark-attendance.blade.php` & `identify-1n.blade.php` **(Blade Views)**: `resources/views/frbas/mark-attendance.blade.php` and `resources/views/frbas/identify-1n.blade.php` capture live webcam frames (`image_base64`) and submit `POST` requests with CSRF tokens.
-- `routes/web.php` **(Route)**: Lines `43–47` route `POST /frbas/mark-attendance` and `POST /frbas/identify-1n` inside `hasFrbasAccess` middleware.
-- `HasFrbasAccess.php` **(Middleware)**: `app/Http/Middleware/HasFrbasAccess.php` (Line `26`) verifies `$user->hasFrbasAccess()` (`app/Models/User.php` Line `92`) server-side.
-- `AttendanceController.php` **(Controller)**: `app/Http/Controllers/AttendanceController.php` (`mark()` Line `825`) handles 1:1 matching against `attendance_students`.
-- `Attendance1NController.php` **(Controller)**: `app/Http/Controllers/Attendance1NController.php` (`index()` Line `30`, `identify()` Line `46`, `extractHex()` Line `279`) handles 1:N identification.
-- `Controller.php` **(Base Authorization)**: `app/Http/Controllers/Controller.php` (`authorizeAttendanceTarget()` Line `15`) enforces role-based target permissions (`Admin` = all roles; `Officer` = self + supervised interns; `Developer` = self only).
-- `BiometricApiService.php` **(Service)**: `app/Services/BiometricApiService.php` runs `checkSingleFace()` (Line `72`), `checkLiveness()` (Line `105`), `getEmbedding()` (Line `129`), `getSimilarity()` (Line `174`), and `identify1N()` (Lines `331–420`).
-- `AttendanceRecord.php`, `AttendanceEvent.php` & `FrbasAuditLog.php` **(Models)**: Persist verified attendance (`attendance_records`), 1:N match events (`attendance_events`), and audit logs (`frbas_audit_logs`).
-
-### Admin 1:1 & 1:N: Data Flow Diagram
-
-```mermaid
-flowchart TD
-    subgraph INGRESS["1. Authenticated FRBAS Request & Role Guard"]
-        V1["mark-attendance.blade.php / identify-1n.blade.php (Blade View)<br>resources/views/frbas/<br>Captures webcam frame (image_base64) + optional roll_id"]
-        R1["routes/web.php (Route)<br>Lines 44 & 47: POST /frbas/mark-attendance & /frbas/identify-1n<br>Protected by auth + forcePasswordReset + hasFrbasAccess"]
-        MW1["HasFrbasAccess.php (Middleware) & User.php (Model)<br>app/Http/Middleware/HasFrbasAccess.php (Line 26) -> User::hasFrbasAccess() (Line 92)<br>Admin: always true | Officer/Dev: requires frbas_access=true | Intern: always false"]
-    end
-
-    subgraph VISION["2. Live NIC Central Vision Pipeline (Zero Local Embeddings)"]
-        Ctrl1["AttendanceController::mark() (L825) / Attendance1NController::identify() (L46)<br>app/Http/Controllers/<br>Extracts hex stream and resolves target or runs 1:N search"]
-        Bio1["BiometricApiService.php (Service)<br>Line 72: checkSingleFace() -> NIC /face_count (must equal 1)<br>Line 105: checkLiveness() -> NIC /face_antispoof (blocks photos/screens)"]
-        Bio2["BiometricApiService.php (Service)<br>Line 331: identify1N() tries NIC /face_identification<br>Line 404: Fallback extracts 512-dim /face_encoding + /face_similarity"]
-        Fail_Vis["Plain User-Friendly Error (HTTP 422 / 503)<br>Logs technical detail via Log::error; never leaks raw JSON to UI"]
-    end
-
-    subgraph AUTHZ["3. Target Scoping & PostgreSQL Persistence"]
-        AuthT["Controller::authorizeAttendanceTarget() (Base Controller)<br>app/Http/Controllers/Controller.php (Line 15)<br>Admin: All roles allowed | Dev: Self only | Officer: Self + Own Interns"]
-        Fail_403["HTTP 403 Forbidden<br>Blocks unauthorized target without writing attendance"]
-        DB_Save["AttendanceRecord.php & AttendanceEvent.php & FrbasAuditLog.php (Models)<br>Inserts into attendance_records, attendance_events, frbas_audit_logs"]
-    end
-
-    V1 --> R1 --> MW1 --> Ctrl1 --> Bio1 --> Bio2
-    Bio2 -->|Spoof, Multi-Face, or Low Score| Fail_Vis
-    Bio2 -->|Verified Match| AuthT
-    AuthT -->|Unauthorized Target| Fail_403
-    AuthT -->|Authorized| DB_Save
-```
+## Scope Overview
+This guide covers **only your exact presentation modules** (no 1:1):
+1. **Admin Portal — 1:N Face Identification** (`/frbas/identify-1n`)
+2. **Admin Portal — Camera Gateways & `X-API-Key`** (`/admin/devices` + Raspberry Pi / IP Camera API)
+3. **Public Portal — 1:N Kiosk & Gate-In / Gate-Out** (`/attendance/1n`, `/gate/in`, `/gate/out`)
+4. **Student / Intern Portal** (`/password/force-reset`, `/trainee/my-attendance`, `/trainee/leave/apply`)
+5. **Officer Portal & Student–Officer Connectivity** (`/officer/intern-approvals`, Direct Intern Registration, `/officer/interns`, `/officer/leave`, Officer 1:N)
 
 ---
 
-## 2. Flow 2: Admin Camera Gateways & `X-API-Key` Hardware Ingress (`/admin/devices` + Raspberry Pi / IP Camera)
+## 1. Admin 1:N Face Identification (`/frbas/identify-1n`)
 
-### How it Works in a Real Physical System vs Current Setup:
-- **Current Admin Provisioning (`/admin/devices`):** Admin registers a physical camera or turnstile in `AdminDeviceController.php`, selects its fixed `direction` (`in` or `out`), and generates a cryptographic `X-API-Key` (`dev_` + 40 random chars). Only the **SHA-256 hash** (`api_key_hash`) is stored in PostgreSQL (`devices`), while the plain key is displayed once to the Admin.
-- **Real Physical System (Raspberry Pi / IP CCTV Camera):**
-  1. A Raspberry Pi (USB/Pi Camera) or RTSP IP camera bridge detects a person and grabs a frame.
-  2. The edge script sends a stateless `POST /api/device/attendance/capture` with HTTP header `X-API-Key: dev_...` and `image_base64`.
-  3. `VerifyDeviceApiKey.php` authenticates the key using timing-safe `hash_equals()`.
-  4. `DeviceCaptureController.php` reads `$device->direction` strictly from the server-side `devices` table (preventing client-side direction spoofing), runs `identify1N()`, updates `devices.last_ping_at`, logs `attendance_events` + `attendance_records`, and returns HTTP `200` (or `503` with `retry: true, retry_after_seconds: 2` if the vision server is temporarily busy).
+### What Happens in This Flow
+Inside the Admin Portal, the camera captures a face without typing any ID. The system verifies single-face count and liveness, searches the cloud 1:N service (with automatic fallback to 512-dimensional embedding matching), confirms role authorization, and records attendance in PostgreSQL.
 
-### Quick File Responsibility Summary (Read this first):
-- `AdminDeviceController.php` **(Controller)**: `app/Http/Controllers/Admin/AdminDeviceController.php` (`index` L12, `store` L26, `toggleStatus` L56, `regenerateKey` L64, `destroy` L77) manages hardware devices and instant key rotation.
-- `Device.php` **(Model)**: `app/Models/Device.php` (`generateApiKey()` L44 creates `'dev_' . Str::random(40)` + SHA-256 hash; `verifyApiKey()` L58 validates with `hash_equals()`).
-- `routes/api.php` **(API Route)**: Line `16` exposes `POST /api/device/attendance/capture` behind `verifyDeviceApiKey` middleware.
-- `VerifyDeviceApiKey.php` **(Middleware)**: `app/Http/Middleware/VerifyDeviceApiKey.php` (`handle()` L13) checks `X-API-Key` against active `devices` rows and rejects invalid/revoked keys with HTTP `401`.
-- `DeviceCaptureController.php` **(Controller)**: `app/Http/Controllers/DeviceCaptureController.php` (`capture()` L31) ingests camera frames, enforces server-owned `direction`, handles 503 retry responses, and updates `attendance_events`, `attendance_records`, and `devices.last_ping_at`.
-
-### Camera Gateways & `X-API-Key`: Data Flow Diagram
+### Data Flow Diagram
 
 ```mermaid
 flowchart TD
-    subgraph ADMIN_DEV["1. Admin Provisioning & Key Generation (/admin/devices)"]
-        Dev_UI["Admin Devices UI -> AdminDeviceController.php (Controller)<br>app/Http/Controllers/Admin/AdminDeviceController.php (L12, L26, L56, L64)<br>Creates device, toggles active status, or regenerates X-API-Key"]
-        Dev_Model["Device.php (Model)<br>app/Models/Device.php (generateApiKey Line 44)<br>Creates plainKey = 'dev_' + Str::random(40) and hash('sha256', plainKey)"]
-        DB_Dev["PostgreSQL: devices table<br>Stores device_code, direction (in/out), api_key_hash, is_active, last_ping_at<br>(Plain key shown once to Admin, never stored in plain text)"]
+    subgraph S1["1. Browser & Route Guard"]
+        V1["identify-1n.blade.php<br>Captures webcam frame"]
+        R1["routes/web.php (L47)<br>POST /frbas/identify-1n"]
+        MW1["HasFrbasAccess.php (L26)<br>Checks User::hasFrbasAccess()"]
     end
 
-    subgraph HW_INGRESS["2. Raspberry Pi / IP Camera Stateless Ingress"]
-        RPi["Raspberry Pi / IP Camera Edge Script<br>Sends POST /api/device/attendance/capture with Header: X-API-Key: dev_..."]
-        API_Route["routes/api.php (API Route)<br>Line 16: Route::post('/attendance/capture')->middleware('verifyDeviceApiKey')"]
-        MW_Key["VerifyDeviceApiKey.php (Middleware)<br>app/Http/Middleware/VerifyDeviceApiKey.php (handle Line 13)<br>Calls Device::verifyApiKey() (Line 58) using constant-time hash_equals()"]
-        Fail_401["HTTP 401 Unauthorized<br>Invalid, missing, or deactivated device key rejected immediately"]
+    subgraph S2["2. Biometric 1:N Pipeline"]
+        C1["Attendance1NController.php (L46)<br>Converts image to hex"]
+        B1["BiometricApiService.php (L331)<br>/face_count -> /face_antispoof -> /face_identification"]
+        B2["BiometricApiService.php (L404)<br>Fallback: /face_encoding + /face_similarity"]
+        FailV["HTTP 422 / 503<br>Plain error message"]
     end
 
-    subgraph HW_PROCESS["3. Biometric 1:N & Resilient Logging"]
-        Cap_Ctrl["DeviceCaptureController.php (Controller)<br>app/Http/Controllers/DeviceCaptureController.php (capture Line 31)<br>Reads server-owned device->direction (L43), extracts hex, calls identify1N()"]
-        Fail_503["AttendanceEvent.php -> attendance_events (service_error)<br>Returns HTTP 503 with retry=true, retry_after_seconds=2 for edge retry"]
-        DB_HW["PostgreSQL: attendance_events + attendance_records + devices.last_ping_at<br>Logs verified punch, updates daily record, and records device heartbeat"]
+    subgraph S3["3. Authorization & Database"]
+        Auth["Controller.php (L15)<br>authorizeAttendanceTarget()"]
+        FailA["HTTP 403<br>Unauthorized target"]
+        DB["PostgreSQL<br>attendance_records + attendance_events"]
     end
 
-    Dev_UI --> Dev_Model --> DB_Dev
-    RPi --> API_Route --> MW_Key
-    MW_Key -->|Invalid or Revoked Key| Fail_401
-    MW_Key -->|Valid Active Device| Cap_Ctrl
-    Cap_Ctrl -->|Vision Server Timeout| Fail_503
-    Cap_Ctrl -->|Verified Match| DB_HW
+    V1 --> R1 --> MW1 --> C1 --> B1
+    B1 -->|External miss| B2
+    B1 -->|Match found| Auth
+    B2 -->|Match found| Auth
+    B2 -->|No match or spoof| FailV
+    Auth -->|Blocked| FailA
+    Auth -->|Allowed| DB
 ```
+
+### File-by-File Breakdown (What Each File Does & Important Lines)
+
+1. **`resources/views/frbas/identify-1n.blade.php`** *(Blade View)*
+   - **What it does:** Renders the authenticated 1:N camera interface, captures the webcam image as base64 (`image_base64`), and sends an AJAX `POST` with the Laravel CSRF token.
+
+2. **`routes/web.php`** *(Routing)*
+   - **Important Line:** **Line 47** (`POST /frbas/identify-1n` -> `Attendance1NController@identify`).
+   - **What it does:** Wraps the endpoint inside `auth`, `forcePasswordReset`, and `hasFrbasAccess` middleware so unauthenticated or unauthorized users cannot reach the controller.
+
+3. **`app/Http/Middleware/HasFrbasAccess.php` & `app/Models/User.php`** *(Middleware & Model)*
+   - **Important Lines:** `HasFrbasAccess.php` **Line 26**; `User.php` **Lines 92–101** (`hasFrbasAccess()`).
+   - **What it does:** Reads `role` and `frbas_access` from the **`users`** table. Admin always returns `true`; Interns always return `false`; Officers and Developers require `frbas_access === true`.
+
+4. **`app/Http/Controllers/Attendance1NController.php`** *(Controller)*
+   - **Important Lines:**
+     - **Line 30** (`index()`): Loads the 1:N page.
+     - **Line 46** (`identify()`): Validates the request, calls `extractHex()` (**Line 279**) to convert base64 JPEG to raw hex bytes, and passes it to `BiometricApiService::identify1N()`.
+   - **What it does:** Orchestrates the 1:N identification request, checks authorization, logs the attendance result, and returns clean JSON without exposing raw backend errors.
+
+5. **`app/Services/BiometricApiService.php`** *(Biometric Service)*
+   - **Important Lines:**
+     - **Line 72** (`checkSingleFace()`): Calls NIC `/face_count` (must equal `1`).
+     - **Line 105** (`checkLiveness()`): Calls NIC `/face_antispoof` (rejects printed photos and mobile screens).
+     - **Line 331** (`identify1N()`): Calls the external NIC `/face_identification` endpoint.
+     - **Lines 404–420** (Fallback): If external 1:N does not match, calls `getEmbedding()` (**Line 129**) for a 512-dim vector, queries **`attendance_students`** (`is_identifiable_1n = true`), compares via `/face_similarity` (**Line 174**), and enforces both the similarity threshold and top-1 vs top-2 margin.
+
+6. **`app/Http/Controllers/Controller.php`** *(Base Authorization)*
+   - **Important Line:** **Line 15** (`authorizeAttendanceTarget()`).
+   - **What it does:** Verifies whether the logged-in user is allowed to mark the matched person. Inside Admin, all roles (Admin, Officer, Developer, Intern) are permitted.
+
+7. **Database Tables Updated:**
+   - **`attendance_records`** (`AttendanceRecord.php`): Inserts daily check-in/check-out timestamp and IP.
+   - **`attendance_events`** (`AttendanceEvent.php`): Logs the 1:N match event, similarity score, and status.
 
 ---
 
-## 3. Flow 3: Public Kiosks (`1:1`, `1:N`) & Gate-In / Gate-Out (`/attendance/public`, `/attendance/1n`, `/gate/in`, `/gate/out`)
+## 2. Admin Camera Gateways & `X-API-Key` (`/admin/devices` + Raspberry Pi / IP Camera)
 
-### What this Mode is:
-Unauthenticated entrance terminals strictly reserved for **Students / Interns only**. If an Officer or Developer attempts to scan at a public kiosk or gate terminal, the system blocks them with HTTP `403`. Physical gate terminals also enforce a **60-second anti-spam debounce** so rapid re-scans do not create duplicate punches.
+### How It Works in a Real Physical System vs Current Setup
+- **In Admin Portal (`/admin/devices`):** Admin registers a physical camera or turnstile, assigns a fixed `direction` (`in` or `out`), and generates a secret `X-API-Key` (`dev_` + 40 random characters). Only the **SHA-256 hash** (`api_key_hash`) is saved in PostgreSQL. The plain key is shown once.
+- **On a Raspberry Pi / IP Camera:** A lightweight script on a Raspberry Pi (with USB/Pi Camera) or RTSP camera bridge captures a frame and sends a stateless `POST /api/device/attendance/capture` with header `X-API-Key: dev_...`. There is no browser login or CSRF token needed. If the vision server is temporarily busy, the API returns HTTP `503` with `retry_after_seconds: 2` so the edge device retries cleanly.
 
-### Quick File Responsibility Summary (Read this first):
-- `FrbasController.php` & `Attendance1NController.php` **(Public Kiosks)**: `publicMarkAttendance()` (L163) and `publicIndex()` (L38) render standalone public kiosks.
-- `GateTerminalController.php` **(Gate Terminals)**: `app/Http/Controllers/GateTerminalController.php` (`showIn` L31, `showOut` L49, `capture` L67) handles `/gate/in`, `/gate/out`, and `POST /gate/capture`.
-- `Controller.php` **(Public Guard)**: `authorizeAttendanceTarget($student, true)` (L15) rejects non-intern targets with HTTP `403` on public kiosks.
-- `GateTerminalController.php` **(Lines 165–238)**: Enforces **Student-Only Policy** (logs `rejected_staff` + returns `403`) and **60-second Debounce Suppression** (`getDebounceRemainingSeconds()`, logs `rate_limited`).
-
-### Public Kiosks & Gate Terminals: Data Flow Diagram
+### Data Flow Diagram
 
 ```mermaid
 flowchart TD
-    subgraph PUB_IN["1. Public Kiosks & Gate Terminals (Unauthenticated)"]
-        K1["/attendance/public -> AttendanceController::mark() (L825)<br>/attendance/1n -> Attendance1NController::identify() (L46)"]
-        G1["/gate/in & /gate/out -> GateTerminalController::capture() (L67)<br>app/Http/Controllers/GateTerminalController.php"]
+    subgraph A1["1. Admin Device Provisioning (/admin/devices)"]
+        AC["AdminDeviceController.php (L12, L26, L64)<br>Create, toggle, or regenerate device key"]
+        DM["Device.php (L44)<br>generateApiKey(): dev_ + 40 chars + SHA-256"]
+        DB1["PostgreSQL: devices<br>Stores api_key_hash & fixed direction"]
     end
 
-    subgraph PUB_GUARD["2. Student-Only Policy & 60s Anti-Spam Debounce"]
-        Bio_Pub["BiometricApiService.php -> NIC Vision API<br>checkSingleFace (L72) -> checkLiveness (L105) -> 1:1 or 1:N Match"]
-        Policy["Controller::authorizeAttendanceTarget(student, true) (L15)<br>& GateTerminalController Staff Check (L165-L201)"]
-        Fail_Staff["AttendanceEvent.php -> attendance_events (rejected_staff)<br>Returns HTTP 403: Reserved for Students/Interns only"]
-        Debounce["AttendanceCalculationService::getDebounceRemainingSeconds() (L204)<br>Has student scanned at same gate within last 60 seconds?"]
-        Fail_Deb["AttendanceEvent.php -> attendance_events (rate_limited)<br>Returns HTTP 200 cooldown notice without duplicate attendance_records"]
+    subgraph A2["2. Hardware Ingress (Raspberry Pi / CCTV)"]
+        HW["Raspberry Pi / IP Camera<br>POST /api/device/attendance/capture + X-API-Key"]
+        AR["routes/api.php (L16)<br>verifyDeviceApiKey middleware"]
+        VK["VerifyDeviceApiKey.php (L13)<br>Device::verifyApiKey() (L58) via hash_equals()"]
+        F401["HTTP 401<br>Invalid or revoked key"]
     end
 
-    subgraph PUB_DB["3. Verified Student Attendance"]
-        DB_Pub["AttendanceEvent.php + AttendanceRecord.php (Models)<br>Inserts into attendance_events (verified) & attendance_records"]
+    subgraph A3["3. Frame Processing & Logging"]
+        DC["DeviceCaptureController.php (L31)<br>Uses server-owned device->direction (L43)"]
+        F503["HTTP 503 (retry_after_seconds: 2)<br>Logs service_error in attendance_events"]
+        DB2["PostgreSQL<br>attendance_events + attendance_records + devices.last_ping_at"]
     end
 
-    K1 --> Bio_Pub
-    G1 --> Bio_Pub
-    Bio_Pub --> Policy
-    Policy -->|Officer or Developer Detected| Fail_Staff
-    Policy -->|Verified Intern| Debounce
-    Debounce -->|Within 60s Cooldown| Fail_Deb
-    Debounce -->|Fresh Punch > 60s| DB_Pub
+    AC --> DM --> DB1
+    HW --> AR --> VK
+    VK -->|Invalid or inactive| F401
+    VK -->|Valid device| DC
+    DC -->|Vision timeout| F503
+    DC -->|Verified match| DB2
 ```
+
+### File-by-File Breakdown (What Each File Does & Important Lines)
+
+1. **`app/Http/Controllers/Admin/AdminDeviceController.php`** *(Controller)*
+   - **Important Lines:**
+     - **Line 12** (`index()`): Lists all registered camera gateways and their last heartbeat (`last_ping_at`).
+     - **Line 26** (`store()`): Creates a new gateway device with `device_code`, `name`, `location`, and fixed `direction` (`in`/`out`).
+     - **Line 56** (`toggleStatus()`): Instantly enables or disables a camera without deleting it.
+     - **Line 64** (`regenerateKey()`): Immediately replaces the old `api_key_hash` with a fresh key if a device is compromised.
+
+2. **`app/Models/Device.php`** *(Model)*
+   - **Important Lines:**
+     - **Line 44** (`generateApiKey()`): Generates `'dev_' . Str::random(40)` (**Line 46**) and its SHA-256 hash (`hash('sha256', $plainKey)` at **Line 47**).
+     - **Line 58** (`verifyApiKey()`): Compares hashes using timing-safe `hash_equals()`.
+
+3. **`routes/api.php`** *(Stateless API Route)*
+   - **Important Line:** **Line 16** (`POST /api/device/attendance/capture` -> `DeviceCaptureController@capture` with `verifyDeviceApiKey` middleware).
+
+4. **`app/Http/Middleware/VerifyDeviceApiKey.php`** *(Middleware)*
+   - **Important Line:** **Line 13** (`handle()`).
+   - **What it does:** Reads the `X-API-Key` header, checks active rows in **`devices`**, verifies the hash, attaches `authenticated_device` to the request, or returns HTTP `401`.
+
+5. **`app/Http/Controllers/DeviceCaptureController.php`** *(Controller)*
+   - **Important Lines:** **Line 31** (`capture()`), **Line 43** (`$direction = $device->direction`), **Lines 56–81** (503 retry handling).
+   - **What it does:** Reads `direction` strictly from the database (so a tampered camera cannot fake `in` as `out`), calls `BiometricApiService::identify1N()`, logs every outcome to **`attendance_events`**, inserts valid punches into **`attendance_records`**, and updates **`devices.last_ping_at`**.
 
 ---
 
-## 4. Flow 4: Student / Intern Portal (`/password/force-reset`, `/trainee/my-attendance`, `/trainee/leave/apply`)
+## 3. Public 1:N Kiosk & Gate-In / Gate-Out (`/attendance/1n`, `/gate/in`, `/gate/out`)
 
-### What this Mode is:
-When an Intern is registered/approved, a 10-character Quick Password (`Str::random(10)`) is generated. On their first login, `forcePasswordReset` middleware forces them to set a personal password before accessing `/trainee/my-attendance`, where they view their monthly attendance calendar (updated live from Public Kiosks/Gates), apply for leave, and see any Officer rejection reason directly on the calendar.
+### What Happens in This Flow
+These terminals sit outside login and are **strictly reserved for Students / Interns**. Staff (Officers and Developers) are blocked with HTTP `403`. Physical gate terminals also enforce a **60-second anti-spam cooldown** so standing in front of a camera does not log duplicate attendance punches.
 
-### Student Portal: Data Flow Diagram
+### Data Flow Diagram
 
 ```mermaid
 flowchart TD
-    S_Log["1. Intern First Login (Quick Password Str::random(10))<br>LoginController::login() (L28)"] --> S_MW["2. bootstrap/app.php (L22)<br>forcePasswordReset middleware intercepts unverified password"]
-    S_MW --> S_PR["3. PasswordChangeController.php (L12, L25, L58)<br>showForceResetForm() -> forceReset() -> Hash::make() updates users"]
-    S_PR --> S_Cal["4. TraineeAttendanceController::myAttendance() (L29)<br>app/Http/Controllers/TraineeAttendanceController.php<br>Reads attendance_records, attendance_events, leaves (w/ rejection_reason)"]
-    S_Cal --> S_Lv["5. TraineeAttendanceController::applyLeave() (L238)<br>POST /trainee/leave/apply -> Inserts/Updates leaves table"]
+    subgraph P1["1. Public Ingress (No Login)"]
+        K1N["/attendance/1n<br>Attendance1NController::identify() (L46)"]
+        Gate["/gate/in & /gate/out<br>GateTerminalController::capture() (L67)"]
+    end
+
+    subgraph P2["2. Vision, Staff Block & 60s Debounce"]
+        Bio["BiometricApiService.php<br>checkSingleFace (L72) -> checkLiveness (L105) -> identify1N (L331)"]
+        Staff["Controller.php (L15) & GateTerminalController (L165-L201)<br>Is matched person an Intern?"]
+        F403["HTTP 403 Forbidden<br>Logs rejected_staff in attendance_events"]
+        Deb["GateTerminalController.php (L204-L238)<br>getDebounceRemainingSeconds() (60s cooldown)"]
+        F200["HTTP 200 Cooldown Notice<br>Logs rate_limited without duplicate record"]
+    end
+
+    subgraph P3["3. Valid Student Punch"]
+        DB["PostgreSQL<br>attendance_events (verified) + attendance_records"]
+    end
+
+    K1N --> Bio
+    Gate --> Bio
+    Bio --> Staff
+    Staff -->|Officer or Developer| F403
+    Staff -->|Student Intern| Deb
+    Deb -->|Scanned < 60s ago| F200
+    Deb -->|Fresh scan| DB
 ```
+
+### File-by-File Breakdown (What Each File Does & Important Lines)
+
+1. **`app/Http/Controllers/Attendance1NController.php`** *(Public 1:N Kiosk)*
+   - **Important Lines:** **Line 38** (`publicIndex()`), **Line 46** (`identify()`).
+   - **What it does:** Renders the public 1:N kiosk and calls `Controller::authorizeAttendanceTarget($student, true)` to block Officers and Developers.
+
+2. **`app/Http/Controllers/GateTerminalController.php`** *(Gate-In / Gate-Out)*
+   - **Important Lines:**
+     - **Lines 31 & 49** (`showIn()`, `showOut()`): Render Gate-In and Gate-Out views.
+     - **Line 67** (`capture()`): Processes live gate camera frames.
+     - **Lines 165–201** (Student-Only Policy): Detects staff (`frbasRegistration->type !== 'intern'` or `stake_level_id`), logs `rejected_staff` in **`attendance_events`**, and returns HTTP `403`.
+     - **Lines 204–238** (60-Second Debounce): Calls `AttendanceCalculationService::getDebounceRemainingSeconds()`. If scanned within 60 seconds, logs `rate_limited` in **`attendance_events`** and skips inserting a duplicate row in **`attendance_records`**.
+
+3. **`app/Http/Controllers/Controller.php`** *(Authorization Guard)*
+   - **Important Line:** **Line 15** (`authorizeAttendanceTarget($student, $isPublicKiosk)`).
+   - **What it does:** When `$isPublicKiosk === true`, only `intern` targets are allowed.
 
 ---
 
-## 5. Flow 5: Officer Portal (`/officer/intern-approvals`, `/officer/interns`, `/officer/leave`, Direct Registration & Officer FRBAS)
+## 4. Student / Intern Portal (`/password/force-reset`, `/trainee/my-attendance`, `/trainee/leave/apply`)
 
-### What this Mode is:
-The Officer Portal is the supervisory hub:
-1. **Intern Face Approvals (`/officer/intern-approvals`):** Reviews pending Interns submitted by Developers, streams their photo securely (`photo()` L42), and either **Approves** (`approve()` L58 — creates `users` + `frbas_registrations` + `attendance_students` + `Str::random(10)` Quick Password at L95) or **Rejects** (`reject()` L201).
-2. **Direct Intern Registration:** Officer can directly enroll an Intern under themselves via `AttendanceController::register()` (L34) without a pending step.
-3. **Supervised Interns (`/officer/interns`):** `OfficerInternController.php` (`index` L13, `show` L42, `photo` L66, `exportAttendance` L81) scopes views to `under_officer_id = officer->id`.
-4. **Leave Inbox (`/officer/leave`):** `OfficerLeaveController.php` (`inbox` L14, `approve` L51, `reject` L66) approves or rejects leave with a mandatory `rejection_reason`.
-5. **Officer FRBAS (1:1 & 1:N):** Officer can mark **Self** and **Own Supervised Interns** (`Controller::authorizeAttendanceTarget()` L15); other Officers' interns are blocked with HTTP `403`.
+### What Happens in This Flow
+When an Intern logs in for the first time with their generated 10-character Quick Password (`Str::random(10)`), middleware forces them to set a personal password. After that, they see their monthly attendance calendar (synced with Public 1:N & Gate-In/Out), apply for leave, and see any Officer rejection reason directly on the calendar.
 
-### Officer Portal: Data Flow Diagram
+### Data Flow Diagram
 
 ```mermaid
 flowchart TD
-    subgraph OFF_APP["1. Developer-Submitted Intern Approval Flow"]
-        O_Inb["OfficerInternApprovalController::index() (L20) & photo() (L42)<br>Reads pending_intern_registrations (where under_officer_id = officer.id)"]
-        O_App["OfficerInternApprovalController::approve() (L58)<br>Generates Quick Password Str::random(10) (L95), sets is_identifiable_1n=true (L183)"]
-        O_Rej["OfficerInternApprovalController::reject() (L201)<br>Marks pending_intern_registrations status=rejected (frees race lock)"]
-        DB_App["PostgreSQL: users + frbas_registrations + attendance_students + pending_intern_registrations"]
-    end
-
-    subgraph OFF_SUP["2. Direct Registration, Leave Inbox & Officer FRBAS"]
-        O_Dir["AttendanceController::register() (L34, L598)<br>Officer directly enrolls intern (no pending step)"]
-        O_Lv["OfficerLeaveController.php (L14, L51, L66)<br>Approves or rejects leave -> updates leaves.status & leaves.rejection_reason"]
-        O_FRBAS["Officer FRBAS (1:1 & 1:N) -> Controller::authorizeAttendanceTarget() (L15)<br>Allows Self + Own Interns (under_officer_id == officer.id); blocks others (403)"]
-    end
-
-    O_Inb --> O_App --> DB_App
-    O_Inb --> O_Rej
+    L1["Intern First Login<br>LoginController::login() (L28)"] --> MW["bootstrap/app.php (L22)<br>forcePasswordReset middleware"]
+    MW --> PR["PasswordChangeController.php (L12, L25, L58)<br>Updates users.password via Hash::make()"]
+    PR --> Cal["TraineeAttendanceController::myAttendance() (L29)<br>Reads attendance_records, attendance_events, leaves"]
+    Cal --> Lv["TraineeAttendanceController::applyLeave() (L238)<br>Inserts/Updates leaves table"]
 ```
+
+### File-by-File Breakdown (What Each File Does & Important Lines)
+
+1. **`bootstrap/app.php`** *(Middleware Registration)*
+   - **Important Line:** **Line 22** (`'forcePasswordReset' => ForcePasswordReset::class`).
+   - **What it does:** Blocks access to `/trainee/my-attendance` until the Intern replaces their temporary Quick Password.
+
+2. **`app/Http/Controllers/Auth/PasswordChangeController.php`** *(Force Password Reset)*
+   - **Important Lines:** **Line 12** (`showForceResetForm()`), **Line 25** (`forceReset()`), **Line 58** (`Hash::make($request->password)`).
+   - **What it does:** Validates the new password, hashes it securely, and updates **`users`**.
+
+3. **`app/Http/Controllers/TraineeAttendanceController.php`** *(Student Calendar & Leave)*
+   - **Important Lines:**
+     - **Line 29** (`myAttendance()`): Reads **`attendance_records`**, **`attendance_events`**, and **`leaves`** to render the monthly calendar, including any Officer `rejection_reason` under rejected leave dates.
+     - **Line 238** (`applyLeave()`) & **Line 315**: Inserts or updates leave requests in **`leaves`**, automatically linked to the Intern's supervising Officer (`under_officer_id`).
 
 ---
 
-## 6. Connectivity Between Student Portal & Officer Portal (End-to-End Bridge)
+## 5. Officer Portal & Student–Officer Connectivity
+
+### What Happens in This Flow
+The Officer Portal connects directly to both the Developer-submitted Intern queue and the Student Portal:
+1. **Approve Developer-Submitted Interns (`/officer/intern-approvals`):** Reviews pending Interns, views their photo securely, and approves (generating their `Str::random(10)` Quick Password and activating 1:N) or rejects (releasing the concurrency lock).
+2. **Direct Intern Registration:** Officer can register an Intern directly under themselves without waiting for approval.
+3. **Supervised Interns & Export (`/officer/interns`):** Views attendance and exports CSV only for Interns where `under_officer_id = officer->id`.
+4. **Leave Inbox (`/officer/leave`):** Approves or rejects Intern leave requests with a mandatory typed `rejection_reason` that appears immediately on the Student's calendar.
+5. **Officer 1:N (`/frbas/identify-1n`):** Officer can mark attendance for **Self** and **Own Supervised Interns**; other Officers' interns are blocked (`403`).
+
+### Student <-> Officer Connectivity Diagram
 
 ```mermaid
 flowchart LR
-    subgraph STUDENT["Student Portal (/trainee/my-attendance)"]
-        ST_Gate["1. Student scans at Public Kiosk / Gate-In / Gate-Out"]
-        ST_Cal["2. Attendance appears live on Student Calendar<br>(attendance_records + attendance_events)"]
-        ST_Lv["3. Student applies for Leave<br>(TraineeAttendanceController::applyLeave L238 -> leaves)"]
-        ST_View["6. Student sees Approved or Rejected + Officer's exact rejection_reason on Calendar"]
+    subgraph STU["Student Portal (/trainee/my-attendance)"]
+        S_Gate["Public 1:N / Gate-In / Gate-Out"]
+        S_Cal["Student Calendar<br>TraineeAttendanceController (L29)"]
+        S_Lv["Apply Leave<br>TraineeAttendanceController (L238)"]
     end
 
-    subgraph DB_BRIDGE["Shared PostgreSQL Bridge"]
-        T_Reg["frbas_registrations (under_officer_id)"]
-        T_Att["attendance_records & attendance_events"]
-        T_Lv["leaves (status, rejection_reason)"]
+    subgraph DB["Shared PostgreSQL Bridge"]
+        T1["frbas_registrations<br>(under_officer_id links Student to Officer)"]
+        T2["attendance_records & attendance_events"]
+        T3["leaves<br>(status + rejection_reason)"]
+        T4["pending_intern_registrations"]
     end
 
-    subgraph OFFICER["Officer Portal (/officer/*)"]
-        OF_Int["4. Officer views Supervised Interns & Exports CSV<br>(OfficerInternController.php L13, L81)"]
-        OF_Lv["5. Officer opens Leave Inbox<br>(OfficerLeaveController::inbox L14 -> approve L51 / reject L66)"]
-        OF_Mark["Officer FRBAS 1:1 / 1:N marks Own Intern<br>(authorizeAttendanceTarget L15)"]
+    subgraph OFF["Officer Portal (/officer/*)"]
+        O_App["Intern Approvals<br>OfficerInternApprovalController (L20, L58, L201)"]
+        O_Int["Supervised Interns & CSV<br>OfficerInternController (L13, L81)"]
+        O_Lv["Leave Inbox<br>OfficerLeaveController (L14, L51, L66)"]
+        O_1N["Officer 1:N<br>Controller.php (L15)"]
     end
 
-    ST_Gate --> T_Att
-    T_Att --> ST_Cal
-    T_Att --> OF_Int
-    ST_Lv --> T_Lv
-    T_Reg --> OF_Lv
-    T_Lv --> OF_Lv
-    OF_Lv -->|Updates status + rejection_reason| T_Lv
-    T_Lv --> ST_View
-    OF_Mark --> T_Att
+    S_Gate --> T2
+    T2 --> S_Cal
+    T2 --> O_Int
+    S_Lv --> T3
+    T1 --> O_Lv
+    T3 --> O_Lv
+    O_Lv -->|Saves status & rejection_reason| T3
+    T3 --> S_Cal
+    O_App -->|Approves & sets under_officer_id| T1
+    O_App -->|Updates status| T4
+    O_1N --> T2
 ```
 
-### How the Connectivity Works in Plain English:
-1. **Linkage Key (`frbas_registrations.under_officer_id`):** Every Intern is bound to a specific Supervising Officer via `under_officer_id` in `frbas_registrations` (set either during Officer's direct registration or upon `OfficerInternApprovalController::approve()`).
-2. **Attendance Sync:** When an Intern scans at `/gate/in`, `/gate/out`, `/attendance/public`, or `/attendance/1n`, rows are written to `attendance_events` and `attendance_records`. Both the **Student's Calendar** (`TraineeAttendanceController::myAttendance()` L29) and the **Officer's Supervised Interns & CSV Export** (`OfficerInternController::index()` L13, `exportAttendance()` L81) read from those exact same tables immediately.
-3. **Leave Sync:** When the Intern submits a leave (`TraineeAttendanceController::applyLeave()` L238), it inserts into `leaves` routed to their `under_officer_id`. The Officer sees it in `OfficerLeaveController::inbox()` (L14). If the Officer rejects it (`reject()` L66), `leaves.rejection_reason` is saved and immediately rendered on the Student's calendar.
+### File-by-File Breakdown (What Each File Does & Important Lines)
+
+1. **`app/Http/Controllers/OfficerInternApprovalController.php`** *(Pending Intern Approvals)*
+   - **Important Lines:**
+     - **Line 20** (`index()`): Lists pending Interns from **`pending_intern_registrations`** assigned to this Officer.
+     - **Line 42** (`photo()`): Streams the pending Intern's photo through authenticated authorization.
+     - **Line 58** (`approve()`): Runs a transaction that generates `$generatedPassword = Str::random(10)` (**Line 95**), creates **`users`** + **`frbas_registrations`** + **`attendance_students`** (`is_identifiable_1n = true` at **Line 183**), and marks **`pending_intern_registrations`** `approved` (**Line 134**).
+     - **Line 201** (`reject()`): Marks **`pending_intern_registrations`** `rejected` (**Line 228**), releasing the lock.
+
+2. **`app/Http/Controllers/AttendanceController.php`** *(Direct Intern Registration)*
+   - **Important Lines:** **Line 34** (`register()`), **Line 598** (`$generatedPassword = Str::random(10)`).
+   - **What it does:** Allows an Officer to directly enroll an Intern under themselves (after `BiometricApiService::findDuplicateFace()` at **Line 223** confirms no duplicate face exists).
+
+3. **`app/Http/Controllers/Officer/OfficerInternController.php`** *(Supervised Interns & Export)*
+   - **Important Lines:** **Line 13** (`index()`), **Line 42** (`show()`), **Line 66** (`photo()`), **Line 81** (`exportAttendance()`).
+   - **What it does:** Reads **`frbas_registrations`**, **`attendance_students`**, and **`attendance_records`** filtered strictly by `under_officer_id = auth()->id()`.
+
+4. **`app/Http/Controllers/OfficerLeaveController.php`** *(Leave Inbox)*
+   - **Important Lines:** **Line 14** (`inbox()`), **Line 51** (`approve()` — updates **`leaves`** at **Line 57**), **Line 66** (`reject()` — saves **`leaves.rejection_reason`** at **Line 78**).
+
+5. **`app/Http/Controllers/Controller.php`** *(Officer 1:N Scope Guard)*
+   - **Important Line:** **Line 15** (`authorizeAttendanceTarget()`).
+   - **What it does:** Allows Officer 1:N for **Self** (`$user->id === $student->user_id`) or **Own Supervised Interns** (`under_officer_id === $user->id`); blocks all other targets with HTTP `403`.
 
 ---
 
-## 7. Technical Talking Points & Likely Scientist Questions (With Exact Code References)
+## 6. Likely Scientist Questions & Exact Technical Answers
 
-1. **"How does `X-API-Key` work for Raspberry Pi / CCTV cameras, and can a compromised camera be revoked?"**
-   - **Code:** `Device.php` (`generateApiKey()` L44, `verifyApiKey()` L58), `AdminDeviceController.php` (`regenerateKey()` L64, `toggleStatus()` L56), `VerifyDeviceApiKey.php` (L13), `DeviceCaptureController.php` (L31).
-   - **Answer:** *"Each device gets `'dev_' . Str::random(40)` whose SHA-256 hash is stored in `devices.api_key_hash`. `VerifyDeviceApiKey` validates incoming `X-API-Key` headers using timing-safe `hash_equals()`. A stolen Raspberry Pi or camera can be revoked in one click via `regenerateKey()` or `toggleStatus()`. Moreover, `DeviceCaptureController` reads `direction` from the DB, never from the camera payload, and returns HTTP `503` with `retry_after_seconds: 2` on transient vision outages."*
-2. **"How do you prevent photo/phone-screen spoofing and false positives in 1:N?"**
-   - **Code:** `BiometricApiService.php` (`checkSingleFace()` L72, `checkLiveness()` L105, `identify1N()` L331–L420).
-   - **Answer:** *"Every frame passes `/face_count == 1` and `/face_antispoof` before encoding or identification. `identify1N()` checks both the minimum similarity threshold and a top-1 vs top-2 margin to reject ambiguous matches."*
-3. **"What if someone tampers with `roll_id` or `direction` in Chrome DevTools or Postman?"**
-   - **Code:** `Controller.php` (`authorizeAttendanceTarget()` L15), `HasFrbasAccess.php` (L26).
-   - **Answer:** *"`authorizeAttendanceTarget()` reads `auth()->user()` from the server-side session and `under_officer_id` from PostgreSQL—never trusting client role flags. Public kiosks force `$isPublicKiosk = true` (Intern-only), Developer FRBAS allows self only, and Officer FRBAS allows self + own supervised interns."*
-4. **"How do you stop rapid-fire duplicate punches at a physical Gate-In / Gate-Out?"**
-   - **Code:** `GateTerminalController.php` (Lines 204–238).
-   - **Answer:** *"`AttendanceCalculationService::getDebounceRemainingSeconds()` enforces a 60-second cooldown per student and gate direction, logging `rate_limited` in `attendance_events` without duplicating `attendance_records`."*
-5. **"Are any face embeddings stored locally on disk or in browser `localStorage`?"**
-   - **Code:** `BiometricApiService.php` (`getEmbedding()` L129).
-   - **Answer:** *"Zero local embeddings. Every live capture is encoded via the NIC Central Vision API (`/face_encoding`) and compared against PostgreSQL (`attendance_students.embedding`), keeping all kiosks and campuses synchronized."*
-6. **"What happens if a user leaves the browser idle for hours and clicks Logout?"**
-   - **Code:** `bootstrap/app.php` (Lines 27–53).
-   - **Answer:** *"Expired-session `POST /logout` requests (`!$request->user()`) are caught cleanly and redirected to `/login` instead of showing `419 Page Expired`, while active sessions still enforce CSRF protection."*
+1. **"How does `X-API-Key` work on a Raspberry Pi or IP camera, and how do you revoke a stolen device?"**
+   - `Device::generateApiKey()` (`Device.php` L44) issues `'dev_' . Str::random(40)` and stores only its SHA-256 hash (`devices.api_key_hash`). `VerifyDeviceApiKey::handle()` (`VerifyDeviceApiKey.php` L13) verifies incoming requests with timing-safe `hash_equals()` (`Device.php` L58). Admin can revoke or rotate a key in one click via `AdminDeviceController::regenerateKey()` (L64) or `toggleStatus()` (L56).
+
+2. **"Can a hacked camera fake its direction (`in` vs `out`) in the API payload?"**
+   - No. `DeviceCaptureController::capture()` (`DeviceCaptureController.php` L43) reads `$device->direction` strictly from the server-side `devices` record, ignoring client-supplied direction.
+
+3. **"What happens if the NIC Vision Server temporarily times out during a Raspberry Pi gate capture?"**
+   - `DeviceCaptureController::capture()` (L56–L81) logs `service_error` into `attendance_events` so no attempt is silently dropped, and returns HTTP `503` with `retry: true, retry_after_seconds: 2` so edge hardware retries automatically.
+
+4. **"How do you prevent photo/phone-screen spoofing and false positives in 1:N?"**
+   - `BiometricApiService::identify1N()` (`BiometricApiService.php` L331) runs `/face_count == 1` (L72) and `/face_antispoof` (L105) before `/face_identification`, and its fallback (L404–L420) enforces both a similarity threshold and a top-1 vs top-2 margin.
+
+5. **"How do you stop rapid duplicate punches at Gate-In / Gate-Out?"**
+   - `GateTerminalController::capture()` (L204–L238) checks `getDebounceRemainingSeconds()` (60-second cooldown per student and gate direction) and logs `rate_limited` in `attendance_events` without duplicating `attendance_records`.
+
+6. **"How do you block Officers/Developers on Public Kiosks or prevent an Officer from marking another Officer's intern?"**
+   - `Controller::authorizeAttendanceTarget()` (`Controller.php` L15) enforces server-side session and `under_officer_id` checks on every POST—returning HTTP `403` even if someone tampers with the request in Chrome DevTools.
