@@ -224,17 +224,19 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    L1["1. Intern Logs In with Quick Password (Str::random(10))<br>LoginController::login() (L28) checks credentials"] --> MW["2. bootstrap/app.php (L22)<br>forcePasswordReset middleware blocks dashboard until password is changed"]
-    MW --> PR["3. PasswordChangeController.php (L12, L25, L58)<br>Hashes new personal password with Hash::make() and saves to users table"]
-    PR --> Cal["4. TraineeAttendanceController::myAttendance() (L29)<br>Loads attendance_records, attendance_events, and leaves + rejection_reason"]
-    Cal --> Lv["5. TraineeAttendanceController::applyLeave() (L238, L315)<br>Saves leave request in leaves table routed to Supervising Officer"]
+    L1["1. LoginController.php (L28) & User.php<br>Intern logs in with Quick Password Str::random(10)"] --> MW["2. bootstrap/app.php (L22) -> ForcePasswordReset.php<br>Blocks dashboard until password is changed"]
+    MW --> PR["3. force-reset.blade.php -> PasswordChangeController.php (L12, L25, L58)<br>Hashes new password via Hash::make() and updates users table"]
+    PR --> Cal["4. TraineeAttendanceController.php (L29) -> my-attendance.blade.php<br>Loads attendance_records, attendance_events, leaves + rejection_reason"]
+    Cal --> Lv["5. my-attendance.blade.php -> TraineeAttendanceController.php (L238, L315)<br>Saves leave request via Leave.php into leaves table"]
 ```
 
 ### File-by-File Breakdown (What Each File Does & Important Lines)
 
-1. **`bootstrap/app.php`** (**Line 22**): Registers `forcePasswordReset` middleware that enforces mandatory password change on first login.
-2. **`app/Http/Controllers/Auth/PasswordChangeController.php`** (**Lines 12, 25, 58**): Renders reset form (`showForceResetForm`), validates and hashes new password (`Hash::make()` at **L58**), and updates **`users`**.
-3. **`app/Http/Controllers/TraineeAttendanceController.php`** (**Lines 29, 238, 315**): `myAttendance()` (**L29**) builds the calendar from **`attendance_records`**, **`attendance_events`**, and **`leaves`**; `applyLeave()` (**L238**) writes leave requests to **`leaves`**.
+1. **`resources/views/auth/passwords/force-reset.blade.php`** *(Blade View)*: Renders the mandatory first-time password reset form.
+2. **`bootstrap/app.php`** (**Line 22**) & **`app/Http/Middleware/ForcePasswordReset.php`**: Intercepts unverified first-time logins and blocks access to `/trainee/my-attendance` until the temporary Quick Password is replaced.
+3. **`app/Http/Controllers/Auth/PasswordChangeController.php`** (**Lines 12, 25, 58**): Renders reset form (`showForceResetForm`), validates and hashes new password (`Hash::make()` at **L58**), and updates **`users`** (`app/Models/User.php`).
+4. **`resources/views/trainee/my-attendance.blade.php`** *(Blade View)*: Displays the Student monthly attendance calendar, leave application modal, and Officer `rejection_reason` under rejected dates.
+5. **`app/Http/Controllers/TraineeAttendanceController.php`** (**Lines 29, 238, 315**): `myAttendance()` (**L29**) reads **`attendance_records`** (`AttendanceRecord.php`), **`attendance_events`** (`AttendanceEvent.php`), and **`leaves`** (`Leave.php`); `applyLeave()` (**L238, L315**) writes leave requests to **`leaves`** routed to `frbas_registrations.under_officer_id`.
 
 ---
 
@@ -255,24 +257,24 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    subgraph STU["Student Portal (/trainee/my-attendance)"]
-        S_Gate["1. Student scans at Public 1:N / Gate / Raspberry Pi<br>(Compares live photo vs saved encoding)"]
-        S_Cal["2. Student Calendar (TraineeAttendanceController L29)<br>Shows live attendance and Officer rejection reason"]
-        S_Lv["3. Student Applies Leave (L238)<br>Sends leave request to Supervising Officer"]
+    subgraph STU["Student Portal (resources/views/trainee/my-attendance.blade.php)"]
+        S_Gate["1. Attendance1NController.php / GateTerminalController.php / DeviceCaptureController.php<br>Student scans -> NIC Cloud verifies & compares encodings"]
+        S_Cal["2. TraineeAttendanceController.php (L29) -> my-attendance.blade.php<br>Shows live attendance and Officer rejection reason"]
+        S_Lv["3. TraineeAttendanceController.php (L238) -> Leave.php<br>Submits leave request to Supervising Officer"]
     end
 
-    subgraph DB["Shared PostgreSQL Database"]
-        T1["frbas_registrations<br>Links Student to Officer via under_officer_id"]
-        T2["attendance_records & attendance_events<br>Stores verified check-in/out & 1:N events"]
-        T3["leaves<br>Stores status & Officer rejection_reason"]
-        T4["pending_intern_registrations<br>Holds Developer-submitted intern + cloud encoding"]
+    subgraph DB["Shared PostgreSQL Bridge (app/Models/*)"]
+        T1["FrbasRegistration.php -> frbas_registrations<br>Links Student to Officer via under_officer_id"]
+        T2["AttendanceRecord.php & AttendanceEvent.php<br>attendance_records & attendance_events"]
+        T3["Leave.php -> leaves<br>Stores status & Officer rejection_reason"]
+        T4["PendingInternRegistration.php -> pending_intern_registrations<br>Holds Developer-submitted intern + cloud encoding"]
     end
 
-    subgraph OFF["Officer Portal (/officer/*)"]
-        O_App["4. Officer Approves Intern (L58, L95, L183)<br>Creates user, saves encoding in attendance_students, generates Quick Password"]
-        O_Int["5. Officer Views Interns & Exports CSV (L13, L81)<br>Filtered strictly by under_officer_id"]
-        O_Lv["6. Officer Leave Inbox (L14, L51, L66)<br>Approves or rejects with clear typed reason"]
-        O_1N["7. Officer 1:N Attendance (Controller.php L15)<br>Marks Self + Own Supervised Interns only"]
+    subgraph OFF["Officer Portal (resources/views/officer/*)"]
+        O_App["4. OfficerInternApprovalController.php (L20, L42, L58, L95, L183, L201)<br>intern-approvals.blade.php -> Creates User, saves encoding, generates Quick Password"]
+        O_Int["5. OfficerInternController.php (L13, L42, L66, L81)<br>officer/interns/index.blade.php & show.blade.php -> Views & exports CSV"]
+        O_Lv["6. OfficerLeaveController.php (L14, L51, L66)<br>leave-inbox.blade.php -> Approves or rejects with typed reason"]
+        O_1N["7. Attendance1NController.php (L46) & Controller.php (L15)<br>Officer 1:N marks Self + Own Supervised Interns only"]
     end
 
     S_Gate -->|Saves punch| T2
@@ -287,6 +289,30 @@ flowchart LR
     O_App -->|Marks approved| T4
     O_1N -->|Saves punch| T2
 ```
+
+### File-by-File Breakdown (What Each File Does & Important Lines)
+
+1. **`resources/views/officer/intern-approvals.blade.php` & `app/Http/Controllers/OfficerInternApprovalController.php`** *(Pending Intern Approvals)*
+   - **Important Lines:**
+     - **Line 20** (`index()`): Lists pending Interns from **`pending_intern_registrations`** (`PendingInternRegistration.php`) assigned to this Officer.
+     - **Line 42** (`photo()`): Streams the pending Intern's photo through authenticated authorization.
+     - **Line 58** (`approve()`): Runs a transaction that generates `$generatedPassword = Str::random(10)` (**Line 95**), creates **`users`** (`User.php`) + **`frbas_registrations`** (`FrbasRegistration.php`) + **`attendance_students`** (`AttendanceStudent.php`, `is_identifiable_1n = true` at **Line 183**), and marks **`pending_intern_registrations`** `approved` (**Line 134**).
+     - **Line 201** (`reject()`): Marks **`pending_intern_registrations`** `rejected` (**Line 228**), releasing the lock.
+
+2. **`app/Http/Controllers/AttendanceController.php`** *(Direct Intern Registration)*
+   - **Important Lines:** **Line 34** (`register()`), **Line 598** (`$generatedPassword = Str::random(10)`).
+   - **What it does:** Allows an Officer to directly enroll an Intern under themselves (after `BiometricApiService::findDuplicateFace()` at **Line 223** confirms no duplicate face exists).
+
+3. **`resources/views/officer/interns/index.blade.php`, `show.blade.php` & `app/Http/Controllers/Officer/OfficerInternController.php`** *(Supervised Interns & Export)*
+   - **Important Lines:** **Line 13** (`index()`), **Line 42** (`show()`), **Line 66** (`photo()`), **Line 81** (`exportAttendance()`).
+   - **What it does:** Reads **`frbas_registrations`**, **`attendance_students`**, and **`attendance_records`** filtered strictly by `under_officer_id = auth()->id()`, and streams CSV exports.
+
+4. **`resources/views/officer/leave-inbox.blade.php` & `app/Http/Controllers/OfficerLeaveController.php`** *(Leave Inbox)*
+   - **Important Lines:** **Line 14** (`inbox()`), **Line 51** (`approve()` — updates **`leaves`** via `Leave.php` at **Line 57**), **Line 66** (`reject()` — saves **`leaves.rejection_reason`** at **Line 78**).
+
+5. **`app/Http/Controllers/Controller.php`** *(Officer 1:N Scope Guard)*
+   - **Important Line:** **Line 15** (`authorizeAttendanceTarget()`).
+   - **What it does:** Allows Officer 1:N (`Attendance1NController.php` **L46**) for **Self** (`$user->id === $student->user_id`) or **Own Supervised Interns** (`under_officer_id === $user->id`); blocks all other targets with HTTP `403`.
 
 ---
 
