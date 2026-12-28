@@ -310,22 +310,87 @@ flowchart LR
 
 ---
 
-## 6. Likely Scientist Questions & Exact Technical Answers
+## 6. Tricky Scientist Questions: DevTools Attacks, Local PostgreSQL & Architecture
 
-1. **"How does `X-API-Key` work on a Raspberry Pi or IP camera, and how do you revoke a stolen device?"**
-   - `Device::generateApiKey()` (`Device.php` L44) issues `'dev_' . Str::random(40)` and stores only its SHA-256 hash (`devices.api_key_hash`). `VerifyDeviceApiKey::handle()` (`VerifyDeviceApiKey.php` L13) verifies incoming requests with timing-safe `hash_equals()` (`Device.php` L58). Admin can revoke or rotate a key in one click via `AdminDeviceController::regenerateKey()` (L64) or `toggleStatus()` (L56).
+### A. Chrome DevTools Live Attack Tests (If They Say "Open DevTools and Try This")
 
-2. **"Can a hacked camera fake its direction (`in` vs `out`) in the API payload?"**
-   - No. `DeviceCaptureController::capture()` (`DeviceCaptureController.php` L43) reads `$device->direction` strictly from the server-side `devices` record, ignoring client-supplied direction.
+1. **"Open DevTools -> Network -> Copy `POST /gate/capture` or `POST /api/device/attendance/capture` as `fetch`, change `direction` from `in` to `out`, and replay it!"**
+   - **What happens & why:**
+     - On **hardware gateway** (`DeviceCaptureController.php` **Line 43**): `$direction = $device->direction;` reads the direction strictly from the PostgreSQL `devices` table—any `direction` field injected in DevTools/cURL is completely ignored.
+     - On **web Gate-In / Gate-Out** (`GateTerminalController.php` **Line 67**): CSRF (`VerifyCsrfToken`) blocks forged cross-site requests, and if an Intern replays their own token within 60 seconds for the same gate, **Lines 204–238** suppress it as `rate_limited`.
 
-3. **"What happens if the NIC Vision Server temporarily times out during a Raspberry Pi gate capture?"**
-   - `DeviceCaptureController::capture()` (L56–L81) logs `service_error` into `attendance_events` so no attempt is silently dropped, and returns HTTP `503` with `retry: true, retry_after_seconds: 2` so edge hardware retries automatically.
+2. **"Open DevTools -> Console and run a `for` loop firing 10 `POST /gate/capture` requests in 2 seconds for the same student. Won't that insert 10 attendance rows?"**
+   - **What happens & why:** No. `GateTerminalController.php` **Lines 204–238** call `AttendanceCalculationService::getDebounceRemainingSeconds()`. Only the first punch writes to `attendance_records`; the remaining 9 are logged as `status = 'rate_limited'` in `attendance_events` (`Line 206–216`) and return HTTP `200` with the remaining cooldown seconds without touching `attendance_records`.
 
-4. **"How do you prevent photo/phone-screen spoofing and false positives in 1:N?"**
-   - `BiometricApiService::identify1N()` (`BiometricApiService.php` L331) runs `/face_count == 1` (L72) and `/face_antispoof` (L105) before `/face_identification`, and its fallback (L404–L420) enforces both a similarity threshold and a top-1 vs top-2 margin.
+3. **"Open DevTools -> Application -> `localStorage`, `sessionStorage`, and `Cookies`. Where is the 512-dim face embedding? Can I read or modify the session cookie?"**
+   - **What happens & why:**
+     - `localStorage` and `sessionStorage` contain **zero face embeddings**—embeddings are extracted live by NIC `/face_encoding` (`BiometricApiService.php` **Line 129**) and stored only server-side in PostgreSQL (`attendance_students.embedding`).
+     - Laravel's session cookie is **AES-256-CBC encrypted and HMAC-signed** (`APP_KEY`) and `HttpOnly`, so editing even 1 byte in DevTools invalidates the MAC and destroys the session.
 
-5. **"How do you stop rapid duplicate punches at Gate-In / Gate-Out?"**
-   - `GateTerminalController::capture()` (L204–L238) checks `getDebounceRemainingSeconds()` (60-second cooldown per student and gate direction) and logs `rate_limited` in `attendance_events` without duplicating `attendance_records`.
+4. **"Log in as an Intern, open DevTools, unhide a button or paste `/officer/intern-approvals` or `/frbas/identify-1n` into the URL bar!"**
+   - **What happens & why:** UI hiding (`navbar-user.blade.php` **Line 278**) is only cosmetic. Every route is protected server-side by `isOfficer` (`OfficerInternApprovalController`) and `HasFrbasAccess` (`HasFrbasAccess.php` **Line 26** -> `User::hasFrbasAccess()` **Line 92**), which always returns `false` for Interns and rejects the request before any controller executes.
 
-6. **"How do you block Officers/Developers on Public Kiosks or prevent an Officer from marking another Officer's intern?"**
-   - `Controller::authorizeAttendanceTarget()` (`Controller.php` L15) enforces server-side session and `under_officer_id` checks on every POST—returning HTTP `403` even if someone tampers with the request in Chrome DevTools.
+5. **"What if I log in as an Officer, open DevTools, and POST `/frbas/identify-1n` with a frame of an Intern who belongs to a DIFFERENT Officer?"**
+   - **What happens & why:** Even though `identify1N()` matches the face, `Controller::authorizeAttendanceTarget()` (`Controller.php` **Line 15**) checks `$student->frbasRegistration->under_officer_id === auth()->id()`. Since `under_officer_id` does not match, it aborts with **HTTP 403** and writes zero rows to `attendance_records`.
+
+---
+
+### B. Local PostgreSQL (`psql` / pgAdmin) Tricky Questions & Live Queries
+
+6. **"Open PostgreSQL `devices` table. Why doesn't `api_key_hash` match the `X-API-Key`, and why did you use SHA-256 instead of AES encryption?"**
+   - **Answer:** AES is two-way (anyone with the key or DB dump + app key can decrypt all camera keys). `Device::generateApiKey()` (`Device.php` **Line 47**) uses **one-way SHA-256** (`hash('sha256', $plainKey)`), and `Device::verifyApiKey()` (**Line 58**) verifies using constant-time `hash_equals()` to prevent timing attacks. Even if PostgreSQL is compromised, no plain `dev_...` key can be recovered.
+
+7. **"Why do you have BOTH `attendance_events` and `attendance_records` in PostgreSQL? Isn't that redundant?"**
+   - **Answer:** They serve two completely different purposes:
+     - `attendance_events` is an **append-only forensic audit stream** of *every* camera/kiosk attempt (`verified`, `rejected_staff`, `rate_limited`, `service_error`, `unidentified`).
+     - `attendance_records` is the **daily consolidated attendance table** (`check_in_at`, `check_out_at`, shift hours) used for calendars and CSV exports. Keeping them separate keeps reporting fast while never losing security/audit events.
+
+8. **"Why did you create a separate `pending_intern_registrations` table instead of just adding `status = 'pending'` to `frbas_registrations`?"**
+   - **Answer:**
+     1. It keeps production biometric tables (`users`, `frbas_registrations`, `attendance_students`) 100% free of unapproved or rejected entries.
+     2. Active `status = 'pending'` rows in `pending_intern_registrations` act as an **atomic concurrency lock**, preventing an Admin or another Developer from duplicate-registering that same Intern while the Officer's approval is pending.
+
+9. **"Why is `under_officer_id` stored on `frbas_registrations` instead of `users`?"**
+   - **Answer:** Biometric identity (`frbas_registrations`) is created during face enrollment (and queued in `pending_intern_registrations` before a `users` row even exists during Developer submission). Storing `under_officer_id` on `frbas_registrations` makes `Controller::authorizeAttendanceTarget()` (**Line 15**) and `OfficerInternController` work uniformly across pending approvals, direct Officer registration, and 1:N attendance.
+
+10. **"Run a live SQL query in PostgreSQL right now to prove: (a) which Interns belong to an Officer, (b) their latest gate events, and (c) rejected leaves with Officer reasons."**
+    - **Ready-to-run PostgreSQL queries (`psql` / pgAdmin):**
+      ```sql
+      -- (a) Interns under a specific Officer + their 1:N status
+      SELECT s.roll_id, s.name, s.is_identifiable_1n, f.under_officer_id
+      FROM attendance_students s
+      JOIN frbas_registrations f ON f.id = s.frbas_registration_id
+      WHERE f.type = 'intern'
+      ORDER BY s.id DESC LIMIT 20;
+
+      -- (b) Latest camera/gate events (including blocked staff & debounced punches)
+      SELECT e.id, e.direction, e.status, e.similarity_score, e.failure_reason, e.captured_at
+      FROM attendance_events e
+      ORDER BY e.captured_at DESC LIMIT 20;
+
+      -- (c) Rejected leaves showing the Officer's rejection reason
+      SELECT id, user_id, start_date, end_date, status, rejection_reason
+      FROM leaves
+      WHERE status = 'rejected'
+      ORDER BY updated_at DESC LIMIT 10;
+      ```
+
+---
+
+### C. "Why Did You Design It This Way?" (Deep Architecture Grilling)
+
+11. **"Why does `BiometricApiService::identify1N()` call `/face_identification` first and then fall back to `/face_encoding` + `/face_similarity`?"**
+    - **Code:** `BiometricApiService.php` **Lines 331–420**.
+    - **Answer:** Calling the external `/face_identification` microservice is fast for large galleries. However, if that container is temporarily out of sync or unreachable, the fallback (**Lines 404–420**) extracts the 512-dim vector via `/face_encoding` and compares against `attendance_students` (`is_identifiable_1n = true`) via `/face_similarity`, guaranteeing zero downtime.
+
+12. **"What if two identical twins or very similar faces are in `attendance_students` during 1:N?"**
+    - **Code:** `BiometricApiService.php` **Lines 369 & 404–420**.
+    - **Answer:** A high similarity score alone is not enough. In the 1:N comparison, we enforce **both** `top1_score >= similarityThreshold (0.65)` **and** `(top1_score - top2_score) >= margin (0.08)`. If two candidates score too close together, the system rejects it as `ambiguous` instead of marking the wrong person.
+
+13. **"Why does `DeviceCaptureController` return HTTP `503` with `retry_after_seconds: 2` when the vision server fails, instead of `500`?"**
+    - **Code:** `DeviceCaptureController.php` **Lines 56–81**.
+    - **Answer:** An unattended Raspberry Pi / edge camera must know the difference between a permanent error (`401` bad `X-API-Key`, `422` missing image) and a transient vision server timeout (`503`). Returning `503` with `retry: true` lets the edge script back off 2 seconds and retry cleanly while `attendance_events` records `service_error` for monitoring.
+
+14. **"Why did you add a custom `419` handler in `bootstrap/app.php` instead of disabling CSRF on `/logout`?"**
+    - **Code:** `bootstrap/app.php` **Lines 27–53**.
+    - **Answer:** Disabling CSRF on `/logout` would expose users to **Logout CSRF attacks** (any external site could force-log out a user). Instead, `bootstrap/app.php` only redirects `419` to `/login` when `!$request->user()` (meaning the session genuinely expired due to inactivity), while still blocking forged `POST /logout` requests on active sessions.
