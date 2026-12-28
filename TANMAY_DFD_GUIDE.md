@@ -52,7 +52,10 @@ flowchart TD
 1. **`resources/views/frbas/identify-1n.blade.php`** *(Blade View)*: Captures webcam photo as base64 (`image_base64`) and sends an AJAX `POST` with the CSRF token.
 2. **`routes/web.php` (Line 47)**: Routes `POST /frbas/identify-1n` through `auth`, `forcePasswordReset`, and `hasFrbasAccess`.
 3. **`app/Http/Middleware/HasFrbasAccess.php` (Lines 13–38)** & **`app/Models/User.php` (Lines 92–101)**: Checks `users.role` and `users.frbas_access`. Admin always passes; Interns are always blocked; Officers/Developers need `frbas_access === true` and `auth_area === 'user'`.
-4. **`app/Http/Controllers/Attendance1NController.php` (Lines 46–135, 279)**: `identify()` converts base64 to hex (`extractHex()` L279), calls `identify1N()`, logs `service_error` if NIC Cloud is down (L68–L83), and blocks non-1:N students (`is_identifiable_1n === false`, L110–L133).
+4. **`app/Http/Controllers/Attendance1NController.php` (Lines 46–235, 279)**:
+   - `identify()` converts base64 to hex (`extractHex()` **L279**), calls `identify1N()`, logs `service_error` if NIC Cloud is down (**L68–L83**), and blocks non-1:N students (`is_identifiable_1n === false`, **L110–L133**).
+   - **Auto Check-In / Check-Out Heuristic (L170–L175):** When `direction = 'auto'`, first scan of the day sets `check_in_at` (`in`), and subsequent scans automatically switch to `out` (`check_out_at`).
+   - **60-Second Debounce (L178–L210):** Calls `AttendanceCalculationService::getDebounceRemainingSeconds()` and logs `rate_limited` in `attendance_events` if scanned again within 60 seconds.
 5. **`app/Services/BiometricApiService.php` (Lines 72, 105, 129, 174, 331–420)**:
    - `checkSingleFace()` (**L72**) -> NIC `/face_count == 1`.
    - `checkLiveness()` (**L105**) -> NIC `/face_antispoof`.
@@ -154,10 +157,11 @@ flowchart TD
 ### Detailed File-by-File Breakdown
 1. **`routes/web.php` (Lines 248–254)**: Exposes `/attendance/1n` (`Attendance1NController::publicIndex()` L38, `identify()` L46) and `/gate/in`, `/gate/out`, `POST /gate/capture` (`GateTerminalController`).
 2. **`app/Http/Controllers/Controller.php` (Line 15)**: `authorizeAttendanceTarget($student, true)` sets `$isPublicKiosk = true` so only `intern` targets are allowed.
-3. **`app/Http/Controllers/GateTerminalController.php` (Lines 31, 49, 67, 165–238, 299)**:
+3. **`app/Http/Controllers/GateTerminalController.php` (Lines 31, 49, 67, 165–296, 299)**:
    - **Lines 165–201 (3-Way Staff Block):** Checks `frbasRegistration->type !== 'intern'`, `stakeLevel->name`, and `department`. Blocks staff as `rejected_staff` (`403`).
-   - **Lines 204–238 (60s Debounce):** Calls `getDebounceRemainingSeconds()` and logs `rate_limited` in `attendance_events` if scanned again within 60 seconds.
-   - **Line 218:** Calls `AttendanceCalculationService::calculateDailySummary()` (**L58**).
+   - **Lines 204–238 (60s Debounce):** Calls `getDebounceRemainingSeconds()` and logs `rate_limited` in `attendance_events` if scanned again within 60 seconds (returning `cooldown_remaining` + `daily_summary` without duplicating punches).
+   - **Lines 254–275 (Smart IN/OUT Sync):** On `in`, sets `check_in_at` **only if not already set** (`!$record->check_in_at`) so re-entering after lunch never erases the morning arrival time; on `out`, updates `check_out_at` to the latest exit time.
+   - **Lines 278–296 (Live Shift Summary):** Calls `AttendanceCalculationService::calculateDailySummary()` (**L278**) in real time and returns `"Welcome, <Name>! Punch recorded."` / `"Goodbye, <Name>! Punch recorded."` with `daily_summary`.
 
 ---
 
