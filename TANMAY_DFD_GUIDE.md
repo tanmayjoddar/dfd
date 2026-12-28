@@ -165,27 +165,28 @@ flowchart TD
 
 ---
 
-## 4. Student / Intern Portal (`/password/force-reset`, `/trainee/my-attendance`, `/trainee/leave/apply`)
+## 4. Student / Intern Portal (`/password/force-reset`, `/user/home`, `/my-attendance`, `/leave/apply`)
 
 ### Simple Non-Tech Explanation
-When an Intern is registered, the system creates a temporary 10-character Quick Password. On their first login, the portal **forces** them to set their own private password. Inside their portal, they see a monthly calendar showing every Gate-In / Gate-Out / 1:N punch, their total daily hours, and a form to apply for leave. If an Officer rejects their leave, the Officer's typed **rejection reason** appears right on their calendar.
+When an Intern is registered, the system creates a temporary 10-character Quick Password. On their first login, the portal **forces** them to set their own private password. Inside their portal (`/user/home` or `/my-attendance`), they see a monthly calendar showing every Gate-In / Gate-Out / 1:N punch, their total daily hours, and a form to apply for leave. If an Officer rejects their leave, the Officer's typed **rejection reason** appears in the **Leave Request Update** banner and on the calendar—and the Intern can click **Re-appeal Leave** (or click the rejected date) to update their reason and re-submit for Officer review.
 
 ### Data Flow Diagram
 
 ```mermaid
 flowchart TD
-    L1["1. LoginController.php (L28) & User.php<br>Intern logs in with Quick Password Str::random(10)"] --> MW["2. bootstrap/app.php (L22) -> ForcePasswordReset.php<br>Blocks dashboard until password is changed"]
+    L1["1. LoginController.php (L28) & User.php<br>Intern logs in with Quick Password Str::random(10)"] --> MW["2. bootstrap/app.php (L22) -> ForcePasswordReset.php (L20)<br>Blocks dashboard until password_changed is true"]
     MW --> PR["3. force-reset.blade.php -> PasswordChangeController.php (L12, L25, L58)<br>Hashes new password via Hash::make() and updates users table"]
-    PR --> Cal["4. TraineeAttendanceController.php (L29) -> my-attendance.blade.php<br>Reads attendance_records, attendance_events, leaves + rejection_reason"]
-    Cal --> Lv["5. my-attendance.blade.php -> TraineeAttendanceController.php (L238, L315)<br>Saves leave request via Leave.php into leaves table"]
+    PR --> Cal["4. HomeController::userHome() (L128) & TraineeAttendanceController::myAttendance() (L29)<br>user/home.blade.php & trainee/my-attendance.blade.php show calendar + rejection_reason"]
+    Cal --> Lv["5. openLeaveModalFromCell(this) -> TraineeAttendanceController::applyLeave() (L238, L315)<br>Apply or Re-appeal rejected leave -> resets leaves.status='pending' & clears rejection_reason"]
 ```
 
 ### Detailed File-by-File Breakdown
-1. **`resources/views/auth/passwords/force-reset.blade.php`**, **`bootstrap/app.php` (Line 22)** & **`app/Http/Middleware/ForcePasswordReset.php`**: Intercepts first-time logins before `/trainee/my-attendance` can open.
+1. **`resources/views/auth/passwords/force-reset.blade.php`**, **`bootstrap/app.php` (Line 22)** & **`app/Http/Middleware/ForcePasswordReset.php` (Line 20)**: Intercepts first-time logins (`!$user->password_changed`) before `/user/home` or `/my-attendance` can open.
 2. **`app/Http/Controllers/Auth/PasswordChangeController.php` (Lines 12, 25, 58)**: `showForceResetForm()` (L12) and `forceReset()` (L25) hash the new password with `Hash::make()` (L58) and update **`users`**.
-3. **`resources/views/trainee/my-attendance.blade.php`** & **`app/Http/Controllers/TraineeAttendanceController.php` (Lines 29, 238, 315)**:
-   - `myAttendance()` (**L29**) reads **`attendance_records`**, **`attendance_events`**, and **`leaves`** (including `rejection_reason`).
-   - `applyLeave()` (**L238, L315**) saves leave dates into **`leaves`** (`Leave.php`), automatically linked to `frbas_registrations.under_officer_id`.
+3. **`resources/views/user/home.blade.php`**, **`resources/views/trainee/my-attendance.blade.php`**, **`app/Http/Controllers/HomeController.php` (Line 128)** & **`app/Http/Controllers/TraineeAttendanceController.php` (Lines 29, 238, 315–328)**:
+   - `userHome()` (**L128**) and `myAttendance()` (**L29**) read **`attendance_records`**, **`attendance_events`**, and **`leaves`** (including `rejection_reason`).
+   - Both views pass leave/rejection data via safe `data-*` attributes into `openLeaveModalFromCell(this)` (preventing multi-line rejection reasons from breaking JS) and provide a **Re-appeal Leave** button in the top **Leave Request Update** banner.
+   - `applyLeave()` (**L238, L315–L328**) saves new leaves or **re-appeals rejected leaves** by resetting `status = 'pending'`, `rejection_reason = null`, `reviewed_by = null`, `reviewed_at = null`, and routing back to `under_officer_id`.
 
 ---
 
@@ -234,10 +235,10 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    subgraph STU["Student Portal (resources/views/trainee/my-attendance.blade.php)"]
+    subgraph STU["Student Portal (user/home.blade.php & trainee/my-attendance.blade.php)"]
         S_Gate["1. Attendance1NController / GateTerminalController / DeviceCaptureController<br>Student scans -> NIC AI Cloud verifies -> logs attendance_events & attendance_records"]
-        S_Cal["2. TraineeAttendanceController.php (L29) -> my-attendance.blade.php<br>Shows punch-in/out calendar, daily hours & Officer rejection reason"]
-        S_Lv["3. TraineeAttendanceController.php (L238) -> Leave.php<br>Applies leave routed to Supervising Officer"]
+        S_Cal["2. HomeController (L128) & TraineeAttendanceController (L29)<br>Shows punch-in/out calendar, daily hours, rejection_reason & Re-appeal Leave button"]
+        S_Lv["3. TraineeAttendanceController::applyLeave() (L238, L315)<br>Applies or re-appeals rejected leave routed to Supervising Officer"]
     end
 
     subgraph DB["Shared PostgreSQL Bridge (app/Models/*)"]
