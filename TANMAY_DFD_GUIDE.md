@@ -48,20 +48,21 @@ flowchart TD
     Auth -->|Allowed| DB
 ```
 
-### Detailed File-by-File Breakdown
-1. **`resources/views/frbas/identify-1n.blade.php`** *(Blade View)*: Captures webcam photo as base64 (`image_base64`) and sends an AJAX `POST` with the CSRF token.
-2. **`routes/web.php` (Line 47)**: Routes `POST /frbas/identify-1n` through `auth`, `forcePasswordReset`, and `hasFrbasAccess`.
-3. **`app/Http/Middleware/HasFrbasAccess.php` (Lines 13–38)** & **`app/Models/User.php` (Lines 92–101)**: Checks `users.role` and `users.frbas_access`. Admin always passes; Interns are always blocked; Officers/Developers need `frbas_access === true` and `auth_area === 'user'`.
+### Detailed File-by-File Breakdown (With Exact Code Logic)
+1. **`resources/views/frbas/identify-1n.blade.php`** *(Blade View)*:
+   - **Logic:** Uses `navigator.mediaDevices.getUserMedia` + HTML5 `<canvas>` to capture a webcam frame as base64 (`image_base64`) and fires an AJAX `fetch()` `POST` with the `<meta name="csrf-token">` header.
+2. **`routes/web.php` (Line 47)**:
+   - **Logic:** Registers `POST /frbas/identify-1n` -> `Attendance1NController@identify` inside the `['auth', 'forcePasswordReset', 'hasFrbasAccess']` middleware group so unauthenticated or non-FRBAS users never reach the controller.
+3. **`app/Http/Middleware/HasFrbasAccess.php` (Lines 13–38)** & **`app/Models/User.php` (Lines 92–101)**:
+   - **Logic:** `HasFrbasAccess::handle()` checks `auth()->check()` (L13) -> `if ($user->isAdmin()) return $next($request)` (L21) -> `if ($user->hasFrbasAccess())` + checks session `auth_area === 'user'` (L26–32), else redirects to `user.home`. Inside `User::hasFrbasAccess()` (L92), Interns always return `false`, and Officers/Developers return `$this->frbas_access === true` (L101).
 4. **`app/Http/Controllers/Attendance1NController.php` (Lines 46–235, 279)**:
-   - `identify()` converts base64 to hex (`extractHex()` **L279**), calls `identify1N()`, logs `service_error` if NIC Cloud is down (**L68–L83**), and blocks non-1:N students (`is_identifiable_1n === false`, **L110–L133**).
-   - **Auto Check-In / Check-Out Heuristic (L170–L175):** When `direction = 'auto'`, first scan of the day sets `check_in_at` (`in`), and subsequent scans automatically switch to `out` (`check_out_at`).
-   - **60-Second Debounce (L178–L210):** Calls `AttendanceCalculationService::getDebounceRemainingSeconds()` and logs `rate_limited` in `attendance_events` if scanned again within 60 seconds.
+   - **Logic (`identify()` & `extractHex()`):** Validates `image_base64`, strips `data:image/...;base64,`, runs `base64_decode($data, true)` + `bin2hex()` (**L279**). Calls `identify1N()` inside `try/catch` (**L64–84**): on exception, logs via `Log::error()`, inserts `status = 'service_error'` in `attendance_events`, and returns HTTP `503`. If `$student->is_identifiable_1n` is false (**L110–133**), logs `rejected_unregistered_1n` and returns `403`.
+   - **Auto Check-In / Check-Out Heuristic (L170–L175):** `if ($requestedDirection === 'auto')` checks today's `AttendanceRecord`—if `$existing && $existing->check_in_at` exists, sets `$direction = 'out'`, else `'in'`.
+   - **60-Second Debounce (L178–L210):** Calls `getDebounceRemainingSeconds()`; if `> 0`, logs `rate_limited` in `attendance_events` and returns `200` without touching `attendance_records`.
 5. **`app/Services/BiometricApiService.php` (Lines 72, 105, 129, 174, 331–420)**:
-   - `checkSingleFace()` (**L72**) -> NIC `/face_count == 1`.
-   - `checkLiveness()` (**L105**) -> NIC `/face_antispoof`.
-   - `identify1N()` (**L331**) -> NIC `/face_identification` (`similarity >= 0.65`).
-   - Secondary Cloud Pipeline (**L404–L420**): If `/face_identification` has no match, gets live vector from NIC `/face_encoding` (**L129**), reads cloud-issued vectors from `attendance_students` (`is_identifiable_1n = true`), and sends **both** to NIC `/face_similarity` (**L174**), enforcing `score >= 0.65` AND `(top1 - top2) >= 0.08` margin.
-6. **`app/Http/Controllers/Controller.php` (Line 15)**: `authorizeAttendanceTarget()` allows Admin to mark all three roles (Officer, Developer, Intern).
+   - **Logic:** `checkSingleFace()` (**L72**) requires `/face_count == 1`; `checkLiveness()` (**L105**) requires `/face_antispoof == real`; `identify1N()` (**L331**) sends hex to NIC `/face_identification` and checks `$similarity >= $this->similarityThreshold (0.65)`. If unmatched, **L404–L420** calls NIC `/face_encoding` (**L129**), queries `AttendanceStudent::where('is_identifiable_1n', true)`, sends each pair to NIC `/face_similarity` (**L174**), and requires `top1 >= 0.65` AND `(top1 - top2) >= 0.08`.
+6. **`app/Http/Controllers/Controller.php` (Line 15)**:
+   - **Logic (`authorizeAttendanceTarget()`):** Inspects `auth()->user()` from the server session: if `Admin`, returns `null` (allowed for Officer, Developer, Intern); if `Developer`, requires `$user->id === $student->user_id`; if `Officer`, requires self or `$student->frbasRegistration->under_officer_id === $user->id`; if `$isPublicKiosk === true`, allows only `intern` targets and returns `403` for others.
 7. **Database Tables Updated:** `attendance_records` (`AttendanceRecord.php`) and `attendance_events` (`AttendanceEvent.php`).
 
 ---
@@ -105,17 +106,21 @@ flowchart TD
     DC2 -->|Face matched| DC3 --> DB2 --> GPIO
 ```
 
-### Detailed File-by-File Breakdown
-1. **`app/Http/Controllers/Admin/AdminDeviceController.php` (Lines 12, 26, 56, 64, 77)**: Manages `/admin/devices` (`index`, `store`, `toggleStatus`, `regenerateKey`, `destroy`).
-2. **`app/Models/Device.php` (Lines 44, 58)**: `generateApiKey()` creates `'dev_' . Str::random(40)` (**L46**) and stores only `hash('sha256', $plainKey)` (**L47**). `verifyApiKey()` (**L58**) uses `hash_equals()`.
-3. **`routes/api.php` (Line 16)**: Stateless endpoint `POST /api/device/attendance/capture` guarded by `verifyDeviceApiKey`.
-4. **`app/Http/Middleware/VerifyDeviceApiKey.php` (Line 13)**: Validates `X-API-Key` against active `devices`, updates `last_ping_at`, or returns `401`.
+### Detailed File-by-File Breakdown (With Exact Code Logic)
+1. **`app/Http/Controllers/Admin/AdminDeviceController.php` (Lines 12, 26, 56, 64, 77)**:
+   - **Logic:** `index()` (**L12**) lists devices ordered by latest ping; `store()` (**L26**) validates `device_code`, `direction` (`in`/`out`), calls `Device::generateApiKey()`, saves `api_key_hash`, and flashes the plain key once; `toggleStatus()` (**L56**) flips `is_active`; `regenerateKey()` (**L64**) overwrites `api_key_hash` with a new key, instantly revoking the old one.
+2. **`app/Models/Device.php` (Lines 44, 58)**:
+   - **Logic:** `generateApiKey()` (**L44**) creates `$plainKey = 'dev_' . Str::random(40)` (**L46**) and `$hash = hash('sha256', $plainKey)` (**L47**). `verifyApiKey()` (**L58**) runs `hash_equals($this->api_key_hash, hash('sha256', $plainKey))` in constant time to prevent timing attacks.
+3. **`routes/api.php` (Line 16)**:
+   - **Logic:** Exposes stateless `POST /api/device/attendance/capture` inside `verifyDeviceApiKey` middleware (no session or CSRF required for edge cameras).
+4. **`app/Http/Middleware/VerifyDeviceApiKey.php` (Line 13)**:
+   - **Logic:** Reads `X-API-Key` header; queries `Device::active()->get()`, runs `verifyApiKey()`, updates `last_ping_at = now()`, attaches `$request->attributes->set('authenticated_device', $device)`, or aborts with `401`.
 5. **`app/Http/Controllers/DeviceCaptureController.php` (Lines 31–272)**:
-   - **Line 43:** Reads `$device->direction` strictly from DB (camera cannot fake `in` vs `out`).
-   - **Line 249 (`extractHex`):** Accepts both multipart `image` file (`$request->file('image')`) and `image_base64`.
-   - **Lines 56–81:** Logs `service_error` in `attendance_events` and returns `503` with `retry_after_seconds: 2` on NIC Cloud timeout.
-   - **Lines 108, 129–159, 162–187:** Enforces `is_identifiable_1n`, blocks staff (`403`), and runs 60s debounce (`AttendanceCalculationService::getDebounceRemainingSeconds()`).
-   - **Lines 190–225:** Inserts `verified` into `attendance_events`, syncs `attendance_records`, and calls `calculateDailySummary()`.
+   - **Line 43:** Sets `$direction = $device->direction` strictly from DB (camera cannot fake `in` vs `out`).
+   - **Line 249 (`extractHex`):** Checks `if ($request->hasFile('image'))` -> `bin2hex(file_get_contents(...))`; else strips `data:` prefix from `image_base64`, runs strict `base64_decode($data, true)`, and converts to hex.
+   - **Lines 56–81:** Catches NIC Cloud exceptions, logs `service_error` in `attendance_events`, and returns `503` with `retry: true, retry_after_seconds: 2`.
+   - **Lines 108, 129–159, 162–187:** Checks `if (!$student->is_identifiable_1n)` (`403`), checks 3-way `$isStaff` (`403`), and calls `getDebounceRemainingSeconds()` (`200` `rate_limited`).
+   - **Lines 190–225:** Inserts `verified` into `attendance_events`, creates/updates today's `attendance_records` (`if ($direction === 'in' && !$record->check_in_at)` sets `check_in_at`; `elseif ($direction === 'out')` updates `check_out_at`), and calls `calculateDailySummary()`.
 
 ---
 
@@ -154,13 +159,15 @@ flowchart TD
     Deb -->|Fresh scan| DB
 ```
 
-### Detailed File-by-File Breakdown
-1. **`routes/web.php` (Lines 248–254)**: Exposes `/attendance/1n` (`Attendance1NController::publicIndex()` L38, `identify()` L46) and `/gate/in`, `/gate/out`, `POST /gate/capture` (`GateTerminalController`).
-2. **`app/Http/Controllers/Controller.php` (Line 15)**: `authorizeAttendanceTarget($student, true)` sets `$isPublicKiosk = true` so only `intern` targets are allowed.
+### Detailed File-by-File Breakdown (With Exact Code Logic)
+1. **`routes/web.php` (Lines 248–254)**:
+   - **Logic:** Exposes unauthenticated public routes `/attendance/1n` (`Attendance1NController::publicIndex()` L38, `identify()` L46) and `/gate/in`, `/gate/out`, `POST /gate/capture` (`GateTerminalController`).
+2. **`app/Http/Controllers/Controller.php` (Line 15)**:
+   - **Logic:** In `Attendance1NController.php` (**L136**), `$isPublicKiosk = !$request->routeIs('frbas.identify-1n.post')` evaluates to `true` on public routes. `authorizeAttendanceTarget($student, true)` then rejects any non-`intern` target with HTTP `403`.
 3. **`app/Http/Controllers/GateTerminalController.php` (Lines 31, 49, 67, 165–296, 299)**:
-   - **Lines 165–201 (3-Way Staff Block):** Checks `frbasRegistration->type !== 'intern'`, `stakeLevel->name`, and `department`. Blocks staff as `rejected_staff` (`403`).
-   - **Lines 204–238 (60s Debounce):** Calls `getDebounceRemainingSeconds()` and logs `rate_limited` in `attendance_events` if scanned again within 60 seconds (returning `cooldown_remaining` + `daily_summary` without duplicating punches).
-   - **Lines 254–275 (Smart IN/OUT Sync):** On `in`, sets `check_in_at` **only if not already set** (`!$record->check_in_at`) so re-entering after lunch never erases the morning arrival time; on `out`, updates `check_out_at` to the latest exit time.
+   - **Lines 165–201 (3-Way Staff Block):** Evaluates `$isStaff` across `frbasRegistration->type !== 'intern'`, `stakeLevel->name`, and `department`. If true, logs `rejected_staff` in `attendance_events` and returns HTTP `403`.
+   - **Lines 204–238 (60s Debounce):** Calls `getDebounceRemainingSeconds()`; if `> 0`, logs `rate_limited` in `attendance_events` and returns `cooldown_remaining` + `daily_summary` without touching `attendance_records`.
+   - **Lines 254–275 (Smart IN/OUT Sync):** Queries today's `AttendanceRecord`; on `in`, sets `check_in_at` **only if not already set** (`!$record->check_in_at`) so re-entering after lunch never erases the morning arrival time; on `out`, updates `check_out_at` to `$now`.
    - **Lines 278–296 (Live Shift Summary):** Calls `AttendanceCalculationService::calculateDailySummary()` (**L278**) in real time and returns `"Welcome, <Name>! Punch recorded."` / `"Goodbye, <Name>! Punch recorded."` with `daily_summary`.
 
 ---
@@ -180,13 +187,15 @@ flowchart TD
     Cal --> Lv["5. openLeaveModalFromCell(this) -> TraineeAttendanceController::applyLeave() (L238, L315)<br>Apply or Re-appeal rejected leave -> resets leaves.status='pending' & clears rejection_reason"]
 ```
 
-### Detailed File-by-File Breakdown
-1. **`resources/views/auth/passwords/force-reset.blade.php`**, **`bootstrap/app.php` (Line 22)** & **`app/Http/Middleware/ForcePasswordReset.php` (Line 20)**: Intercepts first-time logins (`!$user->password_changed`) before `/user/home` or `/my-attendance` can open.
-2. **`app/Http/Controllers/Auth/PasswordChangeController.php` (Lines 12, 25, 58)**: `showForceResetForm()` (L12) and `forceReset()` (L25) hash the new password with `Hash::make()` (L58) and update **`users`**.
+### Detailed File-by-File Breakdown (With Exact Code Logic)
+1. **`resources/views/auth/passwords/force-reset.blade.php`**, **`bootstrap/app.php` (Line 22)** & **`app/Http/Middleware/ForcePasswordReset.php` (Line 20)**:
+   - **Logic:** `ForcePasswordReset::handle()` checks `if (!$user->password_changed && !$user->isAdmin())` (**L20**) and redirects to `route('password.force.reset')`, preventing access to `/user/home` or `/my-attendance` until the temporary Quick Password is replaced.
+2. **`app/Http/Controllers/Auth/PasswordChangeController.php` (Lines 12, 25, 58)**:
+   - **Logic:** `showForceResetForm()` (**L12**) renders the reset view; `forceReset()` (**L25**) validates password strength/confirmation, hashes via `Hash::make($request->password)` (**L58**), sets `password_changed = true`, and updates **`users`**.
 3. **`resources/views/user/home.blade.php`**, **`resources/views/trainee/my-attendance.blade.php`**, **`app/Http/Controllers/HomeController.php` (Line 128)** & **`app/Http/Controllers/TraineeAttendanceController.php` (Lines 29, 238, 315–328)**:
-   - `userHome()` (**L128**) and `myAttendance()` (**L29**) read **`attendance_records`**, **`attendance_events`**, and **`leaves`** (including `rejection_reason`).
-   - Both views pass leave/rejection data via safe `data-*` attributes into `openLeaveModalFromCell(this)` (preventing multi-line rejection reasons from breaking JS) and provide a **Re-appeal Leave** button in the top **Leave Request Update** banner.
-   - `applyLeave()` (**L238, L315–L328**) saves new leaves or **re-appeals rejected leaves** by resetting `status = 'pending'`, `rejection_reason = null`, `reviewed_by = null`, `reviewed_at = null`, and routing back to `under_officer_id`.
+   - **Logic (`userHome()` L128 & `myAttendance()` L29):** Loops over the selected month's dates (`CarbonPeriod`), checks `presentRecords` (`attendance_records` + `attendance_events`) and `leaves` (`Leave.php`), and sets each day's status (`weekend`, `future`, `present`, `leave_approved`, `leave_rejected`, `leave_pending`, `absent`) plus `rejection_reason`.
+   - **Logic (Safe Re-appeal UI):** Both views attach `data-date`, `data-status`, `data-reason`, `data-rejection`, and `data-reviewer` to calendar cells and the **Re-appeal Leave** button, passing them to `openLeaveModalFromCell(this)` so multi-line rejection reasons never break JS.
+   - **Logic (`applyLeave()` L238, L315–L328):** Validates `attendance_date <= today`, blocks if already present (`AttendanceRecord::exists()`) or if leave is `pending`/`approved`, and for `rejected` leaves updates the existing row (`status = 'pending'`, `rejection_reason = null`, `reviewed_by = null`, `reviewed_at = null`, `reviewed_by_officer_id = $officerId`).
 
 ---
 
@@ -214,20 +223,20 @@ flowchart TD
     Exp --> CSV["Streams CSV: Name, Email, Phone, Dept, Domain, Date, Check-in, Check-out, Session, Similarity %"]
 ```
 
-### Detailed File-by-File Breakdown
+### Detailed File-by-File Breakdown (With Exact Code Logic)
 1. **`app/Services/AttendanceCalculationService.php` (Lines 20, 28, 58–125)**:
-   - `isDebounced()` (**L20**) & `getDebounceRemainingSeconds()` (**L28**): Enforces the 60-second cooldown per student and gate direction.
-   - `calculateDailySummary()` (**L58–L125**): Queries `attendance_events` (`status = 'verified'`, ordered `captured_at ASC`) in `'Asia/Kolkata'` timezone, pairs `in` -> `out` intervals (**L111** `$currentIn->diffInMinutes($time)`), sums `$totalMinutes`, and flags incomplete punches (**L98–L105** `'Missing OUT punch'`).
+   - **Logic (`isDebounced()` L20 & `getDebounceRemainingSeconds()` L28):** Queries the latest `verified` `AttendanceEvent` for `(student_id, direction, device_id)`; if `< 60` seconds elapsed, returns remaining cooldown seconds.
+   - **Logic (`calculateDailySummary()` L58–L125):** Queries `attendance_events` (`status = 'verified'`, ordered `captured_at ASC`) in `'Asia/Kolkata'`, pairs each `in` with the next `out` (**L111** `max(0, $currentIn->diffInMinutes($time))`), accumulates `$totalMinutes`, and flags missing `OUT` punches (**L98–L105** `'Missing OUT punch'`).
 2. **`resources/views/officer/interns/index.blade.php`**, **`show.blade.php`** & **`app/Http/Controllers/Officer/OfficerInternController.php` (Lines 13, 42, 66, 81–120)**:
-   - `index()` (**L13**), `show()` (**L42**), `photo()` (**L66**): Scope all queries to `under_officer_id = auth()->id()` (IDOR protection).
-   - `exportAttendance()` (**L81–L120**): Queries `FrbasRegistration::where('type', 'intern')->where('under_officer_id', $officerId)` (**L88–L91**) and `attendanceRecords` between `from_date` and `to_date` (**L98–L101**), returning a `text/csv` download (**L116–L119**).
-3. **`resources/views/officer/intern-approvals.blade.php`** & **`app/Http/Controllers/OfficerInternApprovalController.php` (Lines 20, 42, 58, 95, 134, 183, 201, 228)**:
-   - `index()` (**L20**) & `photo()` (**L42**): Show pending interns and stream photos securely.
-   - `approve()` (**L58**): Runs inside a DB transaction—generates `$generatedPassword = Str::random(10)` (**L95**), creates `users` + `frbas_registrations` + `attendance_students` (`is_identifiable_1n = true` at **L183**), and updates `pending_intern_registrations` (`approved` at **L134**).
-   - `reject()` (**L201**): Updates `pending_intern_registrations` (`rejected` at **L228**), releasing the lock.
-4. **`app/Http/Controllers/AttendanceController.php` (Lines 34, 598)**: Allows Officer direct intern registration (`$generatedPassword = Str::random(10)` at **L598**) after `BiometricApiService::findDuplicateFace()` (**L223**).
-5. **`resources/views/officer/leave-inbox.blade.php`** & **`app/Http/Controllers/OfficerLeaveController.php` (Lines 14, 51, 57, 66, 78)**: Updates `leaves.status` and saves `leaves.rejection_reason`.
-6. **`app/Http/Controllers/Controller.php` (Line 15)**: `authorizeAttendanceTarget()` allows Officer 1:N (`Attendance1NController.php` **L46**) for **Self** or **Own Supervised Interns** only.
+   - **Logic:** `index()` (**L13**), `show()` (**L42**), and `photo()` (**L66**) filter `FrbasRegistration` by `under_officer_id = auth()->id()` (IDOR protection) and stream photos via `Storage::disk('public')->response()`. `exportAttendance()` (**L81–L120**) loops over supervised interns (**L88–L91**), loads `attendanceRecords` between `from_date` and `to_date` (**L98–L101**), and returns a `text/csv` download (**L116–L119**).
+3. **`resources/views/officer/intern-approvals.blade.php`** & **`app/Http/Controllers/OfficerInternApprovalController.php` (Lines 20, 42, 58, 65, 76, 95, 134, 183, 201, 213, 228)**:
+   - **Logic:** `index()` (**L20**) and `photo()` (**L42**) list pending interns and stream photos. `approve()` (**L58**) runs `DB::transaction` with `lockForUpdate()` (**L65, L76–77**) to prevent race conditions, generates `$generatedPassword = Str::random(10)` (**L95**), creates `users` + `frbas_registrations` + `attendance_students` (`is_identifiable_1n = true` at **L183**), and marks `pending_intern_registrations` `approved` (**L134**). `reject()` (**L201**) acquires `lockForUpdate()` (**L213**) and sets `status = 'rejected'` (**L228**).
+4. **`app/Http/Controllers/AttendanceController.php` (Lines 34, 472–486, 568–575, 598)**:
+   - **Logic:** Runs `BiometricApiService::findDuplicateFace()` (**L223**), acquires `lockForUpdate()` inside `DB::transaction` (**L472–486, L568–575**) against `FrbasRegistration`, `User`, and `PendingInternRegistration`, and generates `$generatedPassword = Str::random(10)` (**L598**) for direct Officer/Admin enrollment.
+5. **`resources/views/officer/leave-inbox.blade.php`** & **`app/Http/Controllers/OfficerLeaveController.php` (Lines 14, 51, 57, 66, 78)**:
+   - **Logic:** `inbox()` (**L14**) loads leaves for supervised interns; `approve()` (**L51**) updates `status = 'approved'` (**L57**); `reject()` (**L66**) validates required `rejection_reason` and saves `status = 'rejected'` + `rejection_reason` (**L78**).
+6. **`app/Http/Controllers/Controller.php` (Line 15)**:
+   - **Logic (`authorizeAttendanceTarget()`):** For Officer 1:N (`Attendance1NController.php` **L46**), checks `$user->id === $student->user_id` (Self) OR `$student->frbasRegistration->under_officer_id === $user->id` (Own Intern); blocks all other targets with HTTP `403`.
 
 ---
 
